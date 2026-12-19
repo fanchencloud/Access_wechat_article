@@ -1,0 +1,210 @@
+# Linux 微信支持设计（并行实现 + 薄分发）
+
+- 日期：2026-12-20
+- 状态：已批准（2026-12-20，用户审阅通过）
+- 相关 spike 数据：`data/tmp/linux-spike/`（flows.jsonl、flow_logger.py，临时产物，不进产品）
+
+## 1. 意图与为什么
+
+两个原始诉求：
+
+1. **自动打开指定微信公众号**（例如微信号 `lhktzb` =「走进老河口统战」）并拉取文章。现状：程序只识别"用户已手动打开"的公众号主页窗口，无自动打开能力。
+2. **支持 Linux 上的微信**。现状：项目 Windows-only（UIA 自动化 + 注册表系统代理 + Windows 证书体系）；用户日常在 Linux（GNOME/Wayland + XWayland）上开发使用，官方 Linux 微信 4.1.1.4 与 Windows 版同源架构（Qt 主窗口 + WeChatAppEx Chromium 内核）。
+
+2026-12 的 Linux spike 已验证整条通路可行（结论见附录 A）。用户已拍板：
+
+- 改造方案选 **A：Linux 并行实现 + 薄分发层**（B 完整抽象重构、C AT-SPI 直读正文均被否，理由见 §4）。
+- 自动打开公众号能力 **先只做 Linux**，Windows 维持现状。
+
+## 2. 目标 / 非目标 / 反目标
+
+### 目标
+
+- **G1**：Linux（GNOME + XWayland + 官方微信 4.x）上跑通完整采集主流程：定位/打开公众号主页 → 读文章卡片列表 → 点击文章 → 捕获文章 HTML → 解析 → 归档（复用现有解析/归档/SQLite/Huey/FastAPI/pywebview 层）。
+- **G2**：自动打开指定公众号——账号标识经任务表单输入（用户拍板，见 §5.4），通过搜一搜页自动化（输入账号名 → 搜索 → 点账号结果 → 主页打开），仅 Linux。
+- **G3**：Windows 行为零变化，现有流程无需回归重测（分发层默认走 Windows 现状代码路径）。
+- **G4**：文章 HTML 捕获有双通路：MITM 主通路（点击文章 → 按"重新加载" → 捕获主文档）+ 重请求兜底通路（Chrome UA + 公开参数，已验证 200）。
+
+### 非目标
+
+- Windows 侧搜一搜自动化（G2 仅 Linux；将来若做，UIA 版另行设计）。
+- 非 GNOME 桌面环境（KDE 等 gsettings 不可用）；纯 Wayland 无 XWayland 的会话（微信窗口不在 X11 上，xwininfo/xprop 不可见）。
+- 其他 Linux 微信构建（3.x、wine/Proton 版）。
+- 把 Windows 现有代码重构成平台接口（方案 B 被否；本设计的"薄分发"不做此事）。
+- 评论采集的 Linux 适配：本期范围外。评论相关服务（comment_collect_service 等）依赖窗口交互的部分在 Linux 上不可用；纯 MITM XHR 捕获部分理论可复用，但列为后续独立设计。
+- 离线缓存模块（offline_cache_*）的 Linux 适配：其平台依赖由实施者确认，若含 Windows 专用组件则同样列为后续。
+
+### 反目标
+
+- 不修改微信数据文件（~/.xwechat、xwechat_files），不绕过或伪造微信登录态。
+- 不在主采集路径引入新的重型浏览器依赖（如 Playwright 驱动微信窗口）。
+- 不长期占用用户系统代理：捕获窗口必须短，结束即恢复。
+
+## 3. 约束（spike 实证，2026-12-19/20）
+
+- **C1 a11y 开关前置**：AT-SPI 控件树物化需要 `org.gnome.desktop.a11y.applications screen-reader-enabled=true`，且只对**开关打开后新开的**渲染进程生效；老进程即使开开关也不物化。产品必须检查/置位开关，并处理"已开窗口不物化"（提示重开页面，见 V8）。
+- **C2 Orca 副作用**：开关置 true 后 systemd 会不断复活 Orca 屏幕阅读器（kill 无效，关开关才退出），朗读屏幕干扰用户。缓解手段待验证（V4）；无法抑制时必须显式告知用户。
+- **C3 Qt 主窗口不可自动化**：微信主窗口（Qt 定制构建）无 AT-SPI 树，只能靠 X11 键盘事件模拟（XTest/xdotool，待验证 V3）；搜一搜页、公众号主页、文章页（均为 WeChatAppEx）有完整 AT-SPI 树，可自动化。
+- **C4 文章主文档原生注入**：文章 `/s?` 主 HTML 的首次导航不走 Chromium 网络栈（微信原生层预取/注入，疑似 ilink 通道），MITM 捕获不到；**按文章窗口工具栏"重新加载"按钮可强制走真实网络**，主文档（实测 895KB，含全参数 URL）被完整捕获。公众号主页窗口没有"重新加载"按钮（特殊窗口类型，无浏览器工具栏）。
+- **C5 系统代理**：WeChatAppEx 遵守 gsettings 系统代理（`org.gnome.system.proxy`）；gsettings 代理全局生效（浏览器等所有 GNOME 应用都走），改动须快照/恢复、窗口期短。
+- **C6 CA 信任**：Chromium 系（WeChatAppEx）读 NSS 证书库 `~/.pki/nssdb`；用 certutil（libnss3-tools）装入 mitmproxy CA 后零 TLS 错误。`system.yaml` 现有 `ca_cert_path: .mitmproxy/mitmproxy-ca-cert.cer` 为 Windows 格式，Linux 需 `.pem`（路径处理见 §5.6）。
+- **C7 重请求 UA**：MicroMessenger UA + 无微信会话 → 302 验证码页（wappoc_appmsgcaptcha）；**普通 Chrome UA → 200 完整 HTML**。已验证组合：公开参数（`__biz/mid/idx/sn/chksm`，去掉 key/sessionid 等）+ 项目现有 `CHROME_USER_AGENT` → 200、3.96MB、`js_content`×21、`createTime` 可解析。
+- **C8 版本依赖**：全部结论基于官方微信 4.1.1.4（/opt/wechat/wechat；WeChatAppEx 位于 /opt/wechat/RadiumWMPF/runtime/WeChatAppEx）。按钮名（"重新加载""搜索"等）、树结构、原生注入行为随版本可能变化。
+- **C9 X11 可见性**：微信窗口走 XWayland，xwininfo/xprop 可用；窗口→进程用 `_NET_WM_PID` 属性 → `/proc/<pid>/exe` 路径匹配 WeChatAppEx。AT-SPI 侧 WeChatAppEx 注册为独立 app，frame 名与窗口标题对应（"公众号"/"微信"等）。
+- **C10 文章点击行为**：公众号主页点文章卡片 → 在**同窗口新标签页**打开（document web 标题变为文章标题），与 Windows"文章标签"行为类似但窗口组织不同（Windows 是独立文章窗口，Linux 实测为标签页）。
+- **C11 控件树读取能力**：主页 21 篇文章卡片完整可读（标题+阅读数+点赞数+坐标）；按钮带 Action 接口（`get_n_actions()=2`、`do_action(0)` = press），点击无需坐标模拟。
+- **C12 登录前提（评审轮新增）**：整条流程以**微信客户端已登录**为前提——主文档 URL 的 `key` 参数、公众号主页、文章列表全部依赖登录态；matcher 的非空 `key` 要求隐含依赖此前提。产品不主动检测登录态，但文档、诊断与失败提示须明示该前提。
+
+## 4. 方案记录（用户已选 A）
+
+- **A. Linux 并行实现 + 薄分发层（选用）**：不动 Windows 代码路径；在已存在的工厂注入点（`WindowRuntimeFactory` 的 `*_factory` 参数、`capture_runtime_factory`/`mitm_capture_process` 的 `system_proxy_factory`）按平台选 Windows 或 Linux 实现集合。优点：Windows 零风险、落地最快、解析/归档/队列/API 层全复用；缺点：编排层有少量重复。
+- **B. 完整双平台抽象重构（否）**：抽 PlatformAdapter 接口、两平台都重构走接口。架构最干净但改动面大、Windows 流程需全量回归、周期最长。可将来 Linux 成一等公民时从 A 演化到 B。
+- **C. AT-SPI 直读正文、不碰 MITM（否）**：丢失原始 HTML（项目以 origin/main.html 为证据归档）、拿不到图片 URL、评论结构不全；且 a11y 开关前置（C1/C2 副作用）依然躲不掉。MITM+reload 通路已验证（C4），C 的优势基本消失。
+
+## 5. 架构设计
+
+### 5.1 平台分发点（薄）
+
+现有装配点（已确认，评审轮补全）：
+
+- `src/app/main_orchestrator.py:77`：`window_factory = WindowRuntimeFactory(config)`
+- `dev_server.py:3229`：`window_factory = WindowRuntimeFactory(backend.runtime.config)`
+- `src/services/capture/capture_runtime_factory.py:26`：`system_proxy_factory: Callable = WindowsSystemProxy`（可注入；主流程走 in-process 控制路径 `create_in_process_control`）
+- 任务层真实前台编排：`src/services/task/initial_content_storage_huey_service.py:944` `_run_foreground_capture_flow`（Windows 步骤序列硬编码，Linux 边界决定见 §5.3）
+- `src/services/main_flow/home_scan_service.py:86` `HomeScanService.initialize`：找不到主页窗口时硬 raise——**G2 自动打开的挂接点**
+- 旧路径（本期不适配，保持 Windows 行为）：`ArticleCaptureService`/`CaptureTaskManager`（`main_orchestrator.py` / `dev_server.py:463` 装配）；子进程捕获路径 `mitm_capture_process.run_mitm_capture_process`
+
+修正（评审轮）：原文将 `mitm_capture_process.py:62` 的 `system_proxy_factory` 列为"现有注入点"有误导——该参数只在 `build_proxy_lifecycle` 签名上（默认 `WindowsSystemProxy`），`run_mitm_capture_process` 内部调用**未透传**，Linux 下会静默使用 Windows 代理控制器。决定（作者拍板）：**Linux 捕获只走 in-process 路径**；旧子进程捕获路径本期范围外，将来若要在 Linux 启用，必须先修补透传缺口。
+
+设计：新增一个平台分发模块（如 `src/services/capture/platform_runtime.py`，命名可由实施者定），提供 `build_window_runtime_factory(config)` 与 `build_capture_runtime_factory(config)`：`sys.platform == "linux"` 时返回 Linux 工厂集合，否则返回现状 Windows 默认集合。`WindowRuntimeFactory`/`CaptureRuntimeFactory` 类本身不改（其构造参数已是注入式）。两处装配点改为调用分发模块。Windows 路径逐字节保持现状。
+
+### 5.2 新模块清单（遵循现有扁平命名习惯：`uia_` 前缀 → `atspi_`/`x11_`/`linux_` 前缀）
+
+窗口层 `src/modules/window/`（与 Windows UIA 模块平行，接口对齐现有被注入类）：
+
+| 模块 | 对应 Windows 模块 | 职责 |
+|---|---|---|
+| `linux_home_window_finder.py` | `wechat_home_window_finder.py` | X11 找窗口（xwininfo/xprop 子进程）+ `_NET_WM_PID`→exe 匹配 WeChatAppEx + AT-SPI frame 匹配；导出 `find_wechat_home_window` 同签名函数与 `rect_to_tuple` 兼容物 |
+| `atspi_article_card_reader.py` | `uia_article_card_reader.py` | AT-SPI 树读文章卡片（标题/阅读/点赞/坐标） |
+| `atspi_article_clicker.py` | `article_clicker.py` | `do_action('press')` 点击卡片 |
+| `atspi_home_scroller.py` | `wechat_home_scroller.py` | 主页滚动（手段待验证 V2；候选：Atspi scroll 组件 / xdotool 滚轮 / 键盘） |
+| `atspi_home_reader.py` | `wechat_home_reader.py` | 主页结构读取 |
+| `atspi_document_reader.py` | `wechat_document_reader.py` | document web 标题/内容读取（文章加载检测） |
+| `atspi_browser_tabs.py` | `wechat_browser_tabs.py` | 标签页服务适配：标题变化检测、关标签（V7） |
+| `atspi_window_test_reader.py` | `uia_window_test_reader.py` | 诊断快照读取 |
+| `atspi_search_automator.py` | （无对应，G2 新能力） | 搜一搜页自动化：entry 输入账号名（Atspi text 接口，V1）→ 点"搜索" → 点账号结果按钮 |
+| `linux_home_window_guard.py` | `home_window_activation.py`（WindowsHomeWindowGuard） | Linux 守卫：点击走 `do_action('press')`、无坐标前台依赖 → 默认 **no-op 实现**（消除"仅支持 Windows" raise，`home_scan_service._activate_home_window` 与 `main_orchestrator.restore_home_focus` 调用点不动）；AT-SPI 读/点是否要求窗口聚焦/可见待 V10，若需要则 `xdotool windowactivate`（XWayland 窗口一般可激活） |
+| `home_article_cursor.py` 等游标/日期过滤 | 同名 | 先评估平台无关性：逻辑若纯（基于 reader 输出），直接复用；若含 UIA 调用，抽 Linux 版（评审确认 cursor 无 UIA 依赖、可直接复用；日期过滤依赖 V9 结论） |
+
+系统层 `src/modules/system/`：
+
+| 模块 | 职责 |
+|---|---|
+| `linux_system_proxy.py` | 实现 `proxy_lifecycle.py` 的 `SystemProxyController` 协议（`snapshot/current/enable/restore`），复用 `proxy_state.py` 的 `ProxySnapshot`；gsettings 子进程读写 `org.gnome.system.proxy`（mode/http/https/socks/ignore-hosts 全量快照恢复） |
+| `linux_ca_store.py` | certutil 管理 `~/.pki/nssdb`：检查/创建库（`-N --empty`）、装/删 mitmproxy CA、信任属性；certutil 缺失时报错并给 `apt install libnss3-tools` 指引 |
+| `linux_a11y_switch.py` | `screen-reader-enabled` 检查/置位；Orca 抑制尝试（V4）；无法抑制时输出用户告知文案 |
+
+第三方依赖：PyGObject（gi + Atspi typelib）。安装方式由实施者定（pip + 系统 glib dev 包，或发行版 python3-gi），需在文档/自检中说明。X11/gsettings/certutil 一律子进程调用现有命令（xwininfo/xprop/xdotool/gsettings/certutil），不引入重量级 Python X11 库；缺命令时自检报错给安装指引。
+
+### 5.3 Linux 单篇采集流程（对照 Windows 流程逐步映射）
+
+Windows 现状：刷新卡片 → MITM 子进程 → READY → 点击 → 检测标题 → 关标签 → STOP_CAPTURE → RESULT → 解析保存。
+
+Linux 设计：
+
+1. **前置自检**：a11y 开关（关→置位+走 C1/V8 的重开处理）；CA 已装（`linux_ca_store` 检查，缺则装）；`startup_self_check_service` 的证书自检适配 Linux（Windows 逻辑见该文件，Linux 分支查 NSS 库）。
+2. **定位公众号主页窗口**（`linux_home_window_finder`）；找不到 → 走 §5.4 自动打开通路，或（V3 不可行时）提示用户手动打开一次搜一搜/主页。
+3. **读文章卡片列表**（`atspi_article_card_reader`）；滚动/回弹参数复用 `system.yaml` 现有 window 段。
+4. **MITM 子进程 READY**：复用 `mitm_capture_process`/`ProxyLifecycle`，注入 `LinuxSystemProxy`；代理指向 127.0.0.1:18000。
+5. **点击文章卡片**（`atspi_article_clicker`，press action）→ 同窗口新标签打开（C10）→ 轮询 `atspi_document_reader` 的 document 标题变化判定加载完成（对应 Windows"检测标题"步骤）。
+6. **触发主文档捕获**：在该窗口 AT-SPI 树找"重新加载"按钮 → press → 等 MITM 捕获主文档。**matcher 无需改动**（评审轮修正）：现有 `_analyze_article_url` 已要求 `__biz|biz` + `mid/idx/sn` + 非空 `key`，spike 捕获的 reload URL 含 `key`（登录态前提，C12），Linux 直接复用；从 flow 提取 URL（全参数）+ HTML 响应体。
+7. **关标签**（V7 手段）→ STOP_CAPTURE → RESULT。
+8. **解析保存**：`article_parser`/`html_parse_save_service`/archive 层原样复用（HTML 与 Windows 捕获的同构）。
+9. **兜底通路（G4）**：主文档捕获失败时，用捕获到的 URL 参数走重请求——`build_chrome_document_headers`（现有 `chrome_headers.py`，Chrome UA）+ 公开参数（去 key/sessionid 等会话参数），已验证 200（C7）。注意：现有 `article_html_requester` 回放的是捕获请求头（`build_wechat_document_headers`，MicroMessenger UA）——该路径 Windows 保持不动；Linux 兜底用 Chrome UA 变体（新函数或参数分支，实施者定）。
+
+**步骤序列边界决定（作者拍板，评审轮）**：Linux 与 Windows 序列的差异 = 在"确认标签加载完成"与"关标签"之间插入"找重新加载按钮 → press → 等主文档到达"（Windows `capture_once` 现状是点完立即关标签，`close_as_capture_deadline: true`，system.yaml:72）。决定：该差异用**标签页服务适配器上的新协议钩子**封装——Linux tab 适配器的"关闭"实现内部先做 reload 触发 + 等主文档捕获（带超时），再关标签；任务层 `_run_foreground_capture_flow` 与 `SingleArticleCaptureService.capture_once` 保持共享、不复制。若实施中证明钩子无法表达该序列，退化为给该流程做 Linux 变体（仍在方案 A"编排层少量重复"的代价内，实施者决定并记录）。
+
+### 5.4 自动打开指定公众号（G2，仅 Linux）
+
+- **账号标识输入通道（用户拍板 2026-12-20）：任务表单输入**。任务创建界面加「公众号标识」输入框（接受微信号如 `lhktzb`，或公众号名）；一任务一账号（与现有任务模型一致），自动打开在主页扫描环节触发（挂接点 `HomeScanService.initialize`，见 §5.1）。配套范围：`MainFlowCommand`（main_flow_models.py:21）加字段 + `/api/task/start` payload + Vue 前端（vue-project/src/App.vue，构建产物进 src/webview/assets）。标识缺省时行为维持现状（用户先手动打开窗口，程序扫描当前账号）。
+- **基线通路（spike 已验证组件）**：复用已打开的搜一搜窗口（X11 标题"微信"+ WeChatAppEx 匹配）→ AT-SPI：entry 输入账号名（V1 验证 text 插入）→ 点"搜索"按钮 → 点账号结果按钮 → 公众号主页窗口打开 → 进入 §5.3 步骤 3。
+- **全自动缺口（C3）**：从微信主窗口发起搜一搜需要 Qt 层键盘模拟（xdotool/XTest 发快捷键，V3 验证）。可行 → 全程无人工；不可行 → 降级为**半自动**：首次需用户手动打开搜一搜页，之后程序可反复自动切换公众号（输入→搜索→点结果），主页/搜一搜窗口不主动关闭、跨任务复用。
+- 无论 V3 结果如何，基线通路必须成立；V3 是增强项。产品提示文案按实际达成的自动化程度区分。
+
+### 5.5 a11y 开关与 Orca（C1/C2）
+
+- 开关是控件树物化硬前提：产品启动/任务开始时检查 `screen-reader-enabled`，为 false 时置 true 并记录"已代改系统无障碍开关"的告知。
+- Orca 抑制候选（V4，实施者验证）：`systemctl --user mask/disable` Orca 相关单元；其他 gsettings/dbus 手段。均不可行 → 启动告知用户"屏幕阅读器将被激活"，由用户自行静音。
+- 开关恢复策略：任务结束**不**自动关开关（用户可能连续跑多个任务；频繁翻开关会反复触发 C1 的"老进程不物化"问题）。文档中说明开关常驻的影响。
+
+### 5.6 代理与 CA（C5/C6）
+
+- `LinuxSystemProxy.enable("127.0.0.1:18000")`：快照原 mode/http/https/socks/ignore-hosts → 置 mode=manual、http/https 指向捕获端口。恢复走现有 `ProxyLifecycle` 快照机制（异常路径已覆盖）。gsettings 全局生效的副作用与 Windows 注册表系统代理同性质，捕获窗口短是可接受前提（与现状一致）。
+- **快照保真（作者拍板，评审轮）**：现有 `ProxySnapshot` 仅 4 字段（enabled/server/bypass/auto_config_url）且是横切契约（跨进程序列化 to_dict/from_dict、用户可见消息、前端 proxyDisplay.ts）。gsettings 的保真需求（mode/http/https 分离、socks、ignore-hosts、PAC）无法无损塞进 4 字段——有损编码会在恢复时静默丢掉用户的 SOCKS/PAC 配置（正确性事故）。决定：Linux 快照用 **ProxySnapshot 的扩展形态**（子类或可选字段，实施者择形）携带 gsettings 全量原始状态；基类 4 字段保持 wire/展示兼容（`server` 可编码 `http=…;https=…` 供展示）；恢复只用原始保真字段；Linux 捕获只走 in-process 路径（快照对象驻内存、不经序列化），保真不受损；将来若 Linux 启用子进程路径，须同时处理快照序列化保真。`proxy_points_to` 的 Linux 语义：mode=manual 且 http/https 均指向捕获地址。
+- CA：`linux_ca_store` 装 `.mitmproxy/mitmproxy-ca-cert.pem`（Linux 用 pem；`system.yaml` 的 `ca_cert_path` 配置项做平台化解析或新增 linux 字段，实施者定）；任务结束是否卸载 CA：**不卸载**（常驻无害、避免重复装删；卸载留作用户手动清理函数）。此决定写入实施文档。
+
+### 5.7 自检/诊断 Linux 最小适配集（作者拍板，评审轮）
+
+原则：不展开成诊断 UI 大改造；只适配"Linux 用户能跑任务、能看懂失败"的最小集：
+
+- `CapturePreflightService`（preflight_service.py:49-51）：Linux 分支——CA 检查改 `.pem`/NSS 库存在性，Windows 专属项跳过或标注"仅 Windows"，不误报。
+- CA 安装诊断端点（dev_server.py:3065,3127 现执行 Windows `certutil -user -addstore Root`）与 CA_INSTALL_GUIDE 文案：Linux 分支用 certutil NSS 命令与对应指引。
+- 代理快照消息（dev_server.py:2120）与前端代理展示：适配 Linux 快照编码形态（与 §5.6 决定配套）。
+- Playwright 自检动作文案（现为 PowerShell 命令）等纯文案项：改平台条件文案，不展开。
+- 旧子进程捕获路径相关端点：保持 Windows 行为，Linux 下明确返回"本期不支持"而非误导输出。
+
+## 6. 待验证项（实施前小 spike，全部列入计划）
+
+- **V1** Atspi text 接口向搜一搜 entry 插入中文文本（`insert_text`/`set_text`）。
+- **V2** 主页滚动手段：Atspi scroll-to 组件 / xdotool 滚轮 / 键盘 PageDown， whichever 与现有滚动参数（wheel_steps 等）语义最接近。
+- **V3** XTest/xdotool 向 Qt 主窗口发键盘事件能否唤起搜一搜（决定 G2 全自动 vs 半自动）。
+- **V4** Orca 抑制手段（systemd user 单元 mask 等）。
+- ~~V5~~ **已验证 ✅**：公开参数 + Chrome UA 重请求 → 200 完整 HTML。
+- **V6** 公众号主页列表强制刷新通路：主页窗口无"重新加载"按钮；候选：下拉刷新手势模拟（xdotool 拖拽）、滚到底部分页、重开主页窗口后抓列表 API。影响"新文章判定"的精度（见 R6）。
+- **V7** 关标签操作：AT-SPI 标签条 close 按钮定位与 press。
+- **V8** C1 的"老进程不物化"处理：置位开关后如何让用户窗口重生（提示手动重开 / V3 成功后自动重开）。
+- **V9**（评审轮新增）公众号主页 AT-SPI 树是否含日期组/日期文本与"余下 N 篇"展开入口：Windows reader 依赖"日期组 → 文章卡片"结构与日期文本节点（article_card_reader.py:102,215-231）、home_scan_service.py:222-237 展开逻辑；spike 只报告了标题/阅读/点赞/坐标，未记录日期有无。决定 Linux 日期过滤（ArticleDateFilter、date_seek_scroll_steps_range）可行性；若无日期，按 §10「先验证再定」把降级选项带回用户复选。
+- **V10**（评审轮新增）AT-SPI 读取/点击是否要求窗口聚焦/可见（spike 当时未记录焦点状态）；若需要，验证 Wayland+XWayland 下 `xdotool windowactivate` 可行性（防焦点偷取限制）。
+
+## 7. 风险
+
+- **R1 微信版本升级破坏 UI 结构**（按钮名、树形状、C4 注入行为）：匹配逻辑全部走防御式（名称模糊匹配+角色约束），失败时输出 AT-SPI 树诊断快照（复用 `window_diagnostic_trace_store`）。
+- **R2 系统代理全局窗口期影响用户其他应用**：捕获窗口短 + 异常必恢复（ProxyLifecycle 现有机制）+ 文档告知。
+- **R3 Orca 朗读干扰**：V4；兜底为显式告知。
+- **R4 原生注入行为变化**（未来版本 reload 也不走代理）：G4 重请求兜底已验证（C7）。
+- **R5 PyGObject/X11 工具链安装摩擦**：启动自检给明确缺项与安装命令。
+- **R6 文章去重精度**：V6 未通时主页只能按标题识别文章（弱去重）；兜底为逐篇点击+reload 拿 `(mid, idx)` 精确去重（慢但可靠）。设计接受"标题去重为主、URL 去重按需"的两级策略。
+
+## 8. 留给实施者（builder）的
+
+- 具体文件命名与目录细节（遵循 §5.2 的前缀习惯，可微调）。
+- PyGObject 安装与导入兜底（系统包 vs pip）。
+- gsettings/xprop/certutil 子进程封装细节：超时、错误映射、缺命令自检文案。
+- `home_article_cursor`/`article_date_filter` 等平台无关模块的复用 vs 抽离判断。
+- `system.yaml` 配置扩展方式（linux 段 vs 现有字段平台化解析）。
+- 诊断/日志接入方式（复用 window_diagnostic_trace_store 与现有 trace 回调）。
+- §6 各 V 项的具体验证脚本与结论回填本档。
+
+## 9. 作者拍板记录（2026-12-20 评审轮，供用户阅读时核对）
+
+评审 subagent 提出 7 个问题；5 个由作者直接拍板（均已在对应章节标注），2 个已由用户拍板（§10）：
+
+1. **步骤序列边界**（§5.1/§5.3）：reload 差异用标签适配器新协议钩子封装，任务层流程保持共享；钩子不可表达时退化为 Linux 变体。旧子进程捕获路径本期范围外；`mitm_capture_process` 透传缺口已在 §5.1 修正。
+2. **快照保真**（§5.6）：ProxySnapshot 扩展形态携带 gsettings 全量保真，基类 4 字段保持 wire 兼容；Linux 只走 in-process 路径；`proxy_points_to` 语义已定义。
+3. **窗口守卫**（§5.2）：Linux 守卫为 no-op 实现；聚焦依赖待 V10 验证。
+4. **诊断最小集**（§5.7）：preflight 防误报、CA 端点 Linux 分支、代理消息适配；不展开诊断 UI 改造。
+5. **matcher 不改 + 登录前提**（§5.3 步骤 6、C12）：现有 matcher 已覆盖 reload URL（key 在登录态下必带）；"微信客户端已登录"明示为流程前提。
+
+## 10. 用户拍板（2026-12-20）
+
+1. **G2 账号标识输入通道**：任务表单输入（详见 §5.4）——任务界面加「公众号标识」字段，一任务一账号；配套命令模型/API/Vue 前端范围。
+2. **日期过滤降级策略**：**先验证再定**——V9 前置到实施计划最前；若主页树含日期，设计对齐 Windows、此题作废；若真无日期，届时把「先捕获后过滤」与「Linux 暂关日期过滤」两个选项带回用户选择（实施中不预先承诺降级方案）。
+
+## 附录 A：spike 关键数据（2026-12-19/20）
+
+- 环境：官方微信 4.1.1.4（/opt/wechat/wechat，Qt 主窗口无 AT-SPI）；WeChatAppEx（/opt/wechat/RadiumWMPF/runtime/WeChatAppEx，Chromium 内核）；GNOME Wayland 会话 + XWayland；mitmproxy 12.3.2（端口 18000）。
+- AT-SPI：公众号主页 21 篇文章卡片完整可读（标题/阅读/点赞/坐标）；按钮 `get_n_actions()=2`、`do_action(0)`=press；搜一搜页 entry+搜索按钮+账号结果按钮齐全；文章在搜一搜窗口内以标签打开（document 标题变文章标题）。
+- MITM：WeChatAppEx 遵守 gsettings 代理；NSS 装 CA 后零 TLS 错误；子资源与 XHR API（jsmonitor/audiolyrics/tts/geticon 等，含 uin/key/biz/mid/appmsgid）全捕获；文章主文档首次导航不走代理（C4）；按"重新加载"后捕获 `mp.weixin.qq.com/s?__biz=MzAxMzcxODAxMQ==&mid=2651115589&idx=1&sn=…&chksm=…&key=…` 全参数 URL + 895KB HTML（200）。
+- 重请求：完整捕获 URL + 普通 Chrome UA → 200（3.97MB）；公开参数（去 key 等）+ Chrome UA → 200（3.96MB，`js_content`×21，`createTime=2026-12-17 19:35`）；MicroMessenger UA + 无会话 → 302 wappoc_appmsgcaptcha。
+- 流量证据：`data/tmp/linux-spike/flows.jsonl`（186+ 条 reload 后记录）。
+- 系统状态：spike 改动已全部恢复（代理→127.0.0.1:7897、测试 CA 已删、screen-reader-enabled=false、Orca 已退出、mitmdump 已停）。
