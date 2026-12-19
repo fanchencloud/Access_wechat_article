@@ -37,6 +37,9 @@ dependencies = [
     "playwright>=1.60.0",
     "psutil>=7.2.2",
     "pywebview>=6.2.1",
+    # Linux 下 pywebview 需要原生 GUI 后端（Windows 用内置 EdgeChromium，无需额外依赖）。
+    # 选 Qt 而非 GTK：镜像源上 PyGObject 只有源码包，Qt 路线全部是 wheel。
+    "pywebview[qt]>=6.2.1; sys_platform == 'linux'",
     "requests>=2.34.2",
     "uiautomation>=2.0.29",
     "uvicorn>=0.49.0",

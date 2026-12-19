@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib
 import os
+import platform
 import threading
 import time
 from pathlib import Path
@@ -155,7 +156,12 @@ def run_desktop_app(
             height=WINDOW_HEIGHT,
             min_size=WINDOW_MIN_SIZE,
         )
-        webview.start(icon=str(WINDOW_ICON_PATH))
+        # Linux 下 pywebview 默认先探测 GTK：若只装了 Qt 后端，每次启动都会
+        # 打印一段 ModuleNotFoundError traceback（无害但吓人）。显式指定
+        # gui='qt' 让 Qt 成为首选后端，完全跳过 GTK 探测；失败时仍会回退 GTK。
+        # Windows/macOS 保持默认后端不变。
+        gui = "qt" if platform.system() == "Linux" else None
+        webview.start(icon=str(WINDOW_ICON_PATH), gui=gui)
     finally:
         desktop_server.stop()
 
