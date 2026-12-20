@@ -14,6 +14,10 @@ from src.services.capture.collected_article_lookup_service import (
 )
 from src.services.capture.comment_job_manager import CommentJobManager
 from src.services.capture.html_parse_save_service import HtmlParseSaveService
+from src.services.capture.platform_runtime import (
+    build_capture_runtime_factory,
+    build_window_runtime_factory,
+)
 from src.services.capture.single_article_capture_service import SingleCaptureSettings
 from src.services.capture.window_runtime_factory import WindowRuntimeFactory
 from src.services.config.config_service import ConfigService
@@ -74,16 +78,16 @@ def build_application_runtime(
     config: AppConfig,
 ) -> ApplicationRuntime:
     """根据内存配置重建运行时对象；用于配置保存后刷新主流程上下文。"""
-    window_factory = WindowRuntimeFactory(config)
+    window_factory = build_window_runtime_factory(config)
     process_context = multiprocessing.get_context("spawn")
     write_coordinator = DatabaseWriteCoordinator(context=process_context)
     return ApplicationRuntime(
         config_service=config_service,
         config=config,
         window_factory=window_factory,
-        capture_factory=CaptureRuntimeFactory(
+        capture_factory=build_capture_runtime_factory(
             config,
-            window_factory=window_factory,
+            window_factory,
         ),
         single_capture_settings=SingleCaptureSettings.from_app_config(config),
         database_write_coordinator=write_coordinator,

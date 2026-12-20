@@ -48,7 +48,7 @@ from src.services.archive.offline_cache_job_service import (
     OfflineCacheJobService,
 )
 from src.services.capture.capture_runtime_factory import CaptureRuntimeFactory
-from src.services.capture.window_runtime_factory import WindowRuntimeFactory
+from src.services.capture.platform_runtime import build_window_runtime_factory
 from src.services.history.history_query_service import HistoryQueryService
 from src.services.history.history_clear_service import HistoryClearService
 from src.services.main_flow.main_flow_models import MainFlowCommand
@@ -3226,7 +3226,7 @@ def _window_diagnostic_payload(
     else:
         window_factory = getattr(backend.runtime, "window_factory", None)
         if window_factory is None:
-            window_factory = WindowRuntimeFactory(backend.runtime.config)
+            window_factory = build_window_runtime_factory(backend.runtime.config)
         result = WindowDiagnosticService(
             config=backend.runtime.config,
             window_factory=window_factory,
