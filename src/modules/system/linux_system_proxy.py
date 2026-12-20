@@ -62,10 +62,10 @@ class LinuxSystemProxy:
         if not host or not port:
             raise ValueError(f"代理地址格式应为 host:port，收到 {server!r}")
         self._set("mode", "manual")
-        self._set("http host", host)
-        self._set("http port", int(port))
-        self._set("https host", host)
-        self._set("https port", int(port))
+        for prefix in ("http", "https"):
+            schema = self._endpoint_schema(prefix)
+            self._set("host", host, schema=schema)
+            self._set("port", int(port), schema=schema)
 
     def restore(self, snapshot: ProxySnapshot) -> None:
         """只认 snapshot.raw；缺失则防御性 raise（Windows 快照不可用于 Linux）。"""
@@ -73,13 +73,11 @@ class LinuxSystemProxy:
         if raw is None:
             raise ValueError("ProxySnapshot.raw 缺失，无法无损恢复 Linux 系统代理")
         self._set("mode", raw["mode"])
-        self._set("autohost url", raw["pac_url"])
-        self._set("http host", raw["http"]["host"])
-        self._set("http port", raw["http"]["port"])
-        self._set("https host", raw["https"]["host"])
-        self._set("https port", raw["https"]["port"])
-        self._set("socks host", raw["socks"]["host"])
-        self._set("socks port", raw["socks"]["port"])
+        self._set("autoconfig-url", raw["pac_url"])
+        for prefix in ("http", "https", "socks"):
+            schema = self._endpoint_schema(prefix)
+            self._set("host", raw[prefix]["host"], schema=schema)
+            self._set("port", raw[prefix]["port"], schema=schema)
         self._set("ignore-hosts", raw["ignore_hosts"])
 
     def _read_snapshot(self) -> ProxySnapshot:
@@ -96,26 +94,35 @@ class LinuxSystemProxy:
     def _read_raw(self) -> dict[str, Any]:
         return {
             "mode": str(self._get("mode") or ""),
-            "pac_url": str(self._get("autohost url") or ""),
+            "pac_url": str(self._get("autoconfig-url") or ""),
             "http": self._read_endpoint("http"),
             "https": self._read_endpoint("https"),
             "socks": self._read_endpoint("socks"),
             "ignore_hosts": [str(item) for item in (self._get("ignore-hosts") or [])],
         }
 
+    def _endpoint_schema(self, prefix: str) -> str:
+        """http/https/socks 端点键在各自子 schema（org.gnome.system.proxy.http 等）。"""
+        return f"{self.SCHEMA}.{prefix}"
+
     def _read_endpoint(self, prefix: str) -> dict[str, Any]:
-        host = self._get(f"{prefix} host")
-        port = self._get(f"{prefix} port")
+        schema = self._endpoint_schema(prefix)
+        host = self._get("host", schema=schema)
+        port = self._get("port", schema=schema)
         return {
             "host": str(host or ""),
             "port": int(port) if port else 0,
         }
 
-    def _get(self, key: str) -> Any:
-        return _parse_wire(self._runner(["gsettings", "get", self.SCHEMA, key]))
+    def _get(self, key: str, *, schema: str | None = None) -> Any:
+        return _parse_wire(
+            self._runner(["gsettings", "get", schema or self.SCHEMA, key])
+        )
 
-    def _set(self, key: str, value: Any) -> None:
-        self._runner(["gsettings", "set", self.SCHEMA, key, _to_wire(value)])
+    def _set(self, key: str, value: Any, *, schema: str | None = None) -> None:
+        self._runner(
+            ["gsettings", "set", schema or self.SCHEMA, key, _to_wire(value)]
+        )
 
 
 def _subprocess_runner(argv: Sequence[str]) -> str:
