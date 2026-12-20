@@ -46,7 +46,10 @@ class FakeCaStore:
         self.installed: list = []
         self.uninstalled = 0
 
-    def is_installed(self) -> bool:
+    def is_installed(self, ca_cert_path) -> bool:
+        return self._installed
+
+    def is_nickname_installed(self) -> bool:
         return self._installed
 
     def install(self, ca_cert_path) -> None:

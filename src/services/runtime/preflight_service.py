@@ -87,7 +87,7 @@ class CapturePreflightService:
             if self._ca_store_factory is not None
             else LinuxCaStore()
         )
-        if not store.is_installed():
+        if not store.is_installed(pem_path):
             store.install(pem_path)
 
 

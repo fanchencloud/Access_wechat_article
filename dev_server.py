@@ -2978,7 +2978,7 @@ def _linux_ca_certificate_status_payload(backend: DevBackendContext) -> dict[str
     pem_path = ca_path.with_suffix(".pem")
     ca_file_exists = pem_path.is_file()
     try:
-        installed = bool(_linux_ca_store().is_installed())
+        installed = bool(_linux_ca_store().is_installed(pem_path))
         store_error = ""
     except Exception as exc:
         installed = False
@@ -3204,7 +3204,7 @@ def _linux_install_ca_certificate_payload(backend: DevBackendContext) -> dict[st
 
     store = _linux_ca_store()
     try:
-        if store.is_installed():
+        if store.is_installed(pem_path):
             return {
                 "ok": True,
                 "status": "already-installed",
@@ -3296,7 +3296,7 @@ def _linux_delete_mitm_ca_certificates_payload() -> dict[str, Any]:
     """
     store = _linux_ca_store()
     try:
-        if not store.is_installed():
+        if not store.is_nickname_installed():
             return {
                 "ok": True,
                 "status": "not-installed",
