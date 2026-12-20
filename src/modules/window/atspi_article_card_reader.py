@@ -63,6 +63,23 @@ def node_text(node: dict[str, Any]) -> str:
     return str(node.get("name") or "").strip()
 
 
+def first_static_text(node: dict[str, Any]) -> str:
+    """回退：节点自身文本为空时取子树首个 static 后代文本。
+
+    真实 Linux 树（2026-12-20 E2E 实证）日期段落自身 text/name 均为空，
+    日期原文（"星期五"/"12月12日"）挂在 static 子节点；Windows 快照则把
+    日期直接放在段落自身。两种形态都要能读到日期。
+    """
+    for descendant in iter_dict_nodes(node):
+        if descendant is node:
+            continue
+        if descendant.get("role") == "static":
+            text = node_text(descendant)
+            if text:
+                return text
+    return ""
+
+
 def has_document_web(tree: dict[str, Any]) -> bool:
     return any(node.get("role") == "document web" for node in iter_dict_nodes(tree))
 
@@ -88,7 +105,7 @@ def parse_card_tree(tree: dict[str, Any]) -> list[AtspiCard]:
         for child in node.get("children") or []:
             role = child.get("role")
             if role == "paragraph":
-                current_date = node_text(child)
+                current_date = node_text(child) or first_static_text(child)
                 current_date_rect = tuple(
                     int(value) for value in (child.get("rect") or ())
                 ) or None
@@ -197,6 +214,20 @@ class AtspiArticleCardReader:
             _LOGGER.warning("window_diagnostic_trace_store 写入失败", exc_info=True)
 
 
+def _to_ltrb(rect: tuple[int, int, int, int] | None) -> tuple[int, int, int, int] | None:
+    """AT-SPI 原生 (x, y, w, h) → 项目标准 (left, top, right, bottom)。
+
+    ArticleTarget 的 rect 字段全项目按 ltrb 消费（home_scan_service._valid_rect
+    要求 right>left 且 bottom>top；huey 服务 _rect_from_value 同）。原生格式
+    直传时屏幕 x 坐标远大于宽，会被整体判无效（2026-12-20 E2E 实证）。
+    AtspiCard.rect 本身保持原生形态（点击坐标/指纹/诊断工具在用）。
+    """
+    if not rect:
+        return None
+    x, y, width, height = (int(value) for value in rect)
+    return (x, y, x + width, y + height)
+
+
 def _to_target(
     card: AtspiCard, *, account_name: str, handle: int
 ) -> ArticleTarget:
@@ -214,9 +245,9 @@ def _to_target(
         ).hexdigest(),
         date_text=card.date_text,
         published_date=published.isoformat() if published else "",
-        date_rect=card.date_rect,
-        title_rect=card.rect,
+        date_rect=_to_ltrb(card.date_rect),
+        title_rect=_to_ltrb(card.rect),
         metric_text=f"阅读 {card.read_count} 赞 {card.like_count}",
-        metric_rect=card.rect,
+        metric_rect=_to_ltrb(card.rect),
         raw_title=card.title,
     )

@@ -144,6 +144,82 @@ def test_card_reader_groups_by_date() -> None:
     assert targets[2].published_date.endswith("-12-12")
 
 
+def test_card_reader_date_from_static_child_when_paragraph_self_empty() -> None:
+    """真实 Linux 树：日期段落自身 text/name 为空，日期在其 static 子节点。"""
+
+    tree = _node(
+        "frame", "公众号", (660, 156, 600, 800),
+        children=[
+            _node(
+                "section", "",
+                children=[
+                    _node(
+                        "section", "",
+                        children=[
+                            _node(
+                                "section", "",
+                                children=[
+                                    _node(
+                                        "section", "",
+                                        children=[
+                                            _node(
+                                                "paragraph", "", (784, 435, 352, 33),
+                                                children=[_node("static", "星期五")],
+                                            ),
+                                            _node(
+                                                "button",
+                                                f"《团结报》刊发文章 {_METRIC_188}",
+                                                (784, 467, 352, 217),
+                                            ),
+                                        ],
+                                    ),
+                                ],
+                            ),
+                        ],
+                    ),
+                ],
+            ),
+        ],
+    )
+    cards = parse_card_tree(tree)
+    assert len(cards) == 1
+    assert cards[0].date_text == "星期五"
+
+
+def test_card_reader_targets_convert_native_rect_to_ltrb() -> None:
+    """AT-SPI 原生 (x,y,w,h) → 项目标准 (left,top,right,bottom)。
+
+    home_scan_service._valid_rect 按 ltrb 校验（right>left 且 bottom>top）；
+    原生格式直传时屏幕 x 坐标远大于宽，全部矩形被判无效（2026-12-20 E2E
+    实证：29 条 INCLUDE 候选全被 _to_home_target 跳过）。
+    """
+    reader = AtspiArticleCardReader(bridge=FakeBridge())
+    targets = reader.read(FAKE_WINDOW, account_name="走进老河口统战")
+    second = targets[1]  # button rect (784, 729, 352, 217)；日期段落 (784, 697, 352, 33)
+    assert second.title_rect == (784, 729, 784 + 352, 729 + 217)
+    assert second.metric_rect == (784, 729, 1136, 946)
+    assert second.date_rect == (784, 697, 1136, 730)
+    # 点击坐标仍按原生 (x,y,w,h) 取中心，不受转换影响
+    assert (second.click_x, second.click_y) == (784 + 352 // 2, 729 + 217 // 2)
+
+
+def test_linux_targets_pass_home_scan_rect_gate() -> None:
+    """E2E 回归锁：Linux 卡片 target 必须能通过 home_scan 的 rect 门禁。"""
+    from src.services.main_flow.home_scan_service import HomeScanService
+
+    reader = AtspiArticleCardReader(bridge=FakeBridge())
+    targets = reader.read(FAKE_WINDOW, account_name="走进老河口统战")
+    assert targets
+    for index, target in enumerate(targets):
+        result = HomeScanService._to_home_target(
+            target,
+            account_name="走进老河口统战",
+            snapshot_id="snap-1",
+            sequence=index + 1,
+        )
+        assert result is not None, f"卡片 {index}（{target.title}）被 _to_home_target 拒绝"
+
+
 def test_card_reader_empty_tree_raises_reopen_guidance() -> None:
     reader = AtspiArticleCardReader(bridge=FakeBridge(tree=EMPTY_TREE))
     with pytest.raises(RuntimeError, match="重新打开"):
