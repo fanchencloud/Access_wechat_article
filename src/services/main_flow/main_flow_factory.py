@@ -88,6 +88,11 @@ def _build_trace(runtime_logger: Any | None):
         message = str(event.get("message") or event.get("event") or "主流程事件")
         event_name = str(event.get("event") or "").strip()
         details = event.get("details")
+        if event_name == "batch-run-start":
+            # 每轮批量运行开始即清空摘要去重记忆：同一应用生命周期内
+            # 重复运行相同标识/相同错误时，第二轮的摘要行不被去重吞掉
+            # （2026-12-20 批量测试复盘：两账号同文案失败，第二条被吞）。
+            seen_summary_keys.clear()
         try:
             runtime_logger.write_detail(
                 "INFO",
@@ -105,7 +110,7 @@ def _build_trace(runtime_logger: Any | None):
                 return
             seen_summary_keys.add(dedupe_key)
             runtime_logger.write_summary(
-                "WARN" if "stalled" in event_name else "INFO",
+                _summary_level(event_name, details),
                 summary_message,
                 source="main-flow",
                 channel="main_flow",
@@ -115,6 +120,15 @@ def _build_trace(runtime_logger: Any | None):
             return
 
     return trace
+
+
+def _summary_level(event_name: str, details: Any) -> str:
+    if "stalled" in event_name:
+        return "WARN"
+    if event_name == "batch-result" and isinstance(details, dict):
+        if str(details.get("status") or "") in {"failed", "partial", "cancelled"}:
+            return "WARN"
+    return "INFO"
 
 
 def _summary_trace_message(
@@ -158,9 +172,31 @@ def _summary_trace_message(
         return message
     if event_name == "main-flow-failed":
         error = ""
+        account = ""
         if isinstance(details, dict):
             error = str(details.get("error") or "").strip()
-        return f"主流程异常：{error}" if error else message
+            account = str(details.get("account") or "").strip()
+        if not error:
+            return message
+        # 摘要带账号：批量模式多账号同文案失败不被去重吞掉，且用户能
+        # 分清「单账号失败」与「批量终态失败」（2026-12-20 复盘）。
+        return f"主流程异常「{account}」：{error}" if account else f"主流程异常：{error}"
+    if event_name == "auto-open-diagnostics":
+        # automator 过程日志：warning 进前台摘要（失败归因），info 仅详情。
+        level = ""
+        account = ""
+        if isinstance(details, dict):
+            level = str(details.get("level") or "").strip()
+            account = str(details.get("account") or "").strip()
+        if level != "warning":
+            return ""
+        return f"自动打开「{account}」：{message}" if account else message
+    if event_name == "batch-result":
+        if isinstance(details, dict):
+            result_message = str(details.get("message") or "").strip()
+            if result_message:
+                return result_message
+        return message
     if event_name in {"date-scroll-stalled", "scroll-stalled"}:
         return message
     return ""

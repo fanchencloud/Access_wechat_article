@@ -11,6 +11,7 @@ from .main_flow_models import (
     MainFlowCommand,
     MainFlowContext,
     MainFlowSnapshot,
+    parse_account_identifiers,
 )
 from .main_flow_state import MainFlowState
 
@@ -325,7 +326,9 @@ class MainFlowService:
             offline_label = "离线归档 beta" if command.offline_archive_mode == "beta" else "离线归档"
             content.append(offline_label)
         count_label = "全部符合条件文章" if command.target_count == 0 else f"{command.target_count} 篇"
-        return f"主流程启动：目标 {count_label}，开启{'、'.join(content)}"
+        account_count = len(parse_account_identifiers(command.target_account))
+        account_label = f"，公众号 {account_count} 个" if account_count > 1 else ""
+        return f"主流程启动：目标 {count_label}{account_label}，开启{'、'.join(content)}"
 
 
 def _event_task_index(event: dict[str, Any]) -> int | str:

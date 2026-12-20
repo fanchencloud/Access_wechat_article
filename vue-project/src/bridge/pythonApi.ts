@@ -224,7 +224,8 @@ export type TaskRunOptions = {
   dateFilterMode: 'all' | 'range' | 'before' | 'after'
   startDate?: string
   endDate?: string
-  // 公众号标识（微信号或公众号名），选填；仅 Linux G2 通路使用。
+  // 公众号标识（微信号或公众号名），选填；Linux AT-SPI 与 Windows 搜一搜自动化通路使用。
+  // 支持多个标识（逗号/顿号/分号/换行分隔），主流程按序逐个打开采集。
   targetAccount?: string
   selections: {
     articleDetail: boolean

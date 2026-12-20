@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -12,9 +13,29 @@ OfflineArchiveMode = Literal["standard", "beta"]
 ArticleTaskStatus = Literal["running", "success", "skipped_collected", "failed", "cancelled"]
 ArticleTaskPhase = Literal["precheck", "foreground", "detail", "comments", "offline", "finished"]
 
+# 多公众号标识分隔符：半角/全角逗号、顿号、分号、换行。公众号名可能含
+# 空格，故不按空白切分。
+_ACCOUNT_IDENTIFIERS_SEPARATOR = re.compile(r"[,，、;；\n\r]+")
+
 
 def _text(value: Any) -> str:
     return " ".join(str(value or "").split())
+
+
+def parse_account_identifiers(value: Any) -> list[str]:
+    """解析任务表单填写的公众号标识为有序去重列表。
+
+    支持多标识（逗号/顿号/分号/换行分隔）；空输入返回空列表（主流程
+    按手动单次运行处理）。每个标识做 _text 空白归一化。
+    """
+    identifiers: list[str] = []
+    seen: set[str] = set()
+    for part in _ACCOUNT_IDENTIFIERS_SEPARATOR.split(str(value or "")):
+        identifier = _text(part)
+        if identifier and identifier not in seen:
+            seen.add(identifier)
+            identifiers.append(identifier)
+    return identifiers
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,13 +51,19 @@ class MainFlowCommand:
     offline_archive_mode: OfflineArchiveMode = "standard"
     skip_collected_records: bool = False
     single_task_interval_seconds: float = 0.0
-    # 公众号标识（微信号或公众号名），任务表单填写；Task 16 的 G2 钩子消费。
-    # Windows 不在 UI 暴露该字段，传入亦被 Task 16 钩子忽略。
+    # 公众号标识（微信号或公众号名），任务表单填写；G2 钩子消费。
+    # 支持多标识（parse_account_identifiers 解析）：批量时协调器逐个
+    # 替换 target_account 为本轮标识并经 batch_position 标记轮次。
     target_account: str | None = None
+    # 批量编排轮次（1 起）：>0 表示本命令属于多标识批量的第 N 个公众号，
+    # 由协调器设置；主页定位据此跳过 finder（避免误选上一账号窗口）。
+    batch_position: int = 0
 
     def __post_init__(self) -> None:
         if int(self.target_count) < 0:
             raise ValueError("任务数量不能小于 0")
+        if int(self.batch_position) < 0:
+            raise ValueError("批量轮次不能小于 0")
         if self.date_filter_mode not in {"all", "range", "before", "after"}:
             raise ValueError(f"不支持的日期筛选模式：{self.date_filter_mode}")
         if self.offline_archive_mode not in {"standard", "beta"}:
@@ -47,6 +74,7 @@ class MainFlowCommand:
             raise ValueError("日期范围必须同时提供起始日期和截止日期")
         # frozen dataclass：归一化用 object.__setattr__（空串/空白 → None）。
         object.__setattr__(self, "target_account", _text(self.target_account) or None)
+        object.__setattr__(self, "batch_position", int(self.batch_position))
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any]) -> "MainFlowCommand":
