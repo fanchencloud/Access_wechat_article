@@ -224,6 +224,8 @@ export type TaskRunOptions = {
   dateFilterMode: 'all' | 'range' | 'before' | 'after'
   startDate?: string
   endDate?: string
+  // 公众号标识（微信号或公众号名），选填；仅 Linux G2 通路使用。
+  targetAccount?: string
   selections: {
     articleDetail: boolean
     offlineArchive?: boolean

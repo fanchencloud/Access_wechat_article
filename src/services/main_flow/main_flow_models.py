@@ -30,6 +30,9 @@ class MainFlowCommand:
     offline_archive_mode: OfflineArchiveMode = "standard"
     skip_collected_records: bool = False
     single_task_interval_seconds: float = 0.0
+    # 公众号标识（微信号或公众号名），任务表单填写；Task 16 的 G2 钩子消费。
+    # Windows 不在 UI 暴露该字段，传入亦被 Task 16 钩子忽略。
+    target_account: str | None = None
 
     def __post_init__(self) -> None:
         if int(self.target_count) < 0:
@@ -42,6 +45,8 @@ class MainFlowCommand:
             raise ValueError("单篇任务间隔不能小于 0")
         if self.date_filter_mode == "range" and bool(self.start_date) != bool(self.end_date):
             raise ValueError("日期范围必须同时提供起始日期和截止日期")
+        # frozen dataclass：归一化用 object.__setattr__（空串/空白 → None）。
+        object.__setattr__(self, "target_account", _text(self.target_account) or None)
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any]) -> "MainFlowCommand":
@@ -69,6 +74,7 @@ class MainFlowCommand:
             single_task_interval_seconds=float(
                 payload.get("singleTaskIntervalSeconds", payload.get("requestIntervalSeconds", 0)) or 0
             ),
+            target_account=payload.get("targetAccount", payload.get("target_account")),
         )
 
     def to_dict(self) -> dict[str, Any]:

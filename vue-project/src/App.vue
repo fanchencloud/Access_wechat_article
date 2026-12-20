@@ -140,6 +140,7 @@ const pageCount = computed<number | null>({
 const taskDateFilterOpen = ref(false)
 const taskStartDate = ref('')
 const taskEndDate = ref('')
+const taskTargetAccount = ref('')
 const taskDateRangeValue = computed<TaskDateRangeValue>({
   get: () => {
     if (!taskStartDate.value || !taskEndDate.value) {
@@ -731,6 +732,7 @@ function buildTaskRunOptions(): TaskRunOptions {
     dateFilterMode: mode,
     startDate: mode === 'range' || mode === 'after' ? (taskStartDate.value || undefined) : undefined,
     endDate: mode === 'range' || mode === 'before' ? (taskEndDate.value || undefined) : undefined,
+    targetAccount: taskTargetAccount.value.trim() || undefined,
     selections: {
       articleDetail: true,
       offlineArchive: downloadSelections.value.offlineArchive,
@@ -1427,6 +1429,22 @@ onBeforeUnmount(() => {
                     :controls="true"
                     :disabled="taskSettingsLocked"
                     aria-label="设定任务"
+                  />
+                </div>
+              </div>
+
+              <div class="task-volume-row task-target-row">
+                <div class="task-control-label">
+                  <label for="target-account">公众号标识（选填，Linux）</label>
+                </div>
+                <div class="task-target-control">
+                  <AInput
+                    id="target-account"
+                    v-model:value="taskTargetAccount"
+                    class="task-target-input"
+                    placeholder="微信号或公众号名，如 lhktzb"
+                    :disabled="taskSettingsLocked"
+                    aria-label="公众号标识"
                   />
                 </div>
               </div>
