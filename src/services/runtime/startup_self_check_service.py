@@ -4,11 +4,15 @@ from datetime import datetime
 import importlib.util
 import json
 from pathlib import Path
+import shutil
 import sqlite3
+import subprocess
 import sys
 import time
 from typing import Any, Callable
 
+from src.modules.system.linux_a11y_switch import LinuxA11ySwitch
+from src.services.capture.platform_runtime import is_linux
 from src.storage.sqlite.database_initializer import REQUIRED_TABLES, read_required_tables
 
 
@@ -21,7 +25,27 @@ PLAYWRIGHT_INSTALL_COMMAND = (
     '$env:PLAYWRIGHT_BROWSERS_PATH="$PWD\\.playwright-browsers"; '
     "uv run playwright install chromium"
 )
+LINUX_PLAYWRIGHT_INSTALL_COMMAND = (
+    'PLAYWRIGHT_BROWSERS_PATH="$PWD/.playwright-browsers"; '
+    "uv run playwright install chromium"
+)
 CA_INSTALL_GUIDE = "系统配置 -> 诊断工具 -> MITM 管理 -> CA证书安装"
+LINUX_CA_INSTALL_GUIDE = (
+    "系统配置 -> 诊断工具 -> MITM 管理 -> CA证书安装"
+    "（Linux 经 certutil 写入 NSS 信任库 ~/.pki/nssdb，依赖 libnss3-tools）"
+)
+LINUX_DEPENDENCY_APT_GUIDANCE = (
+    "sudo apt install python3-gi gir1.2-atspi-2.0 x11-utils xdotool libnss3-tools"
+)
+# Linux 依赖项：AT-SPI 控件树、gsettings 开关/代理、xdotool 键盘合成是硬前提；
+# certutil（CA 安装）与 xwininfo（窗口几何）为辅助项。
+_LINUX_DEPENDENCIES = (
+    ("gi_atspi", "AT-SPI（gi/Atspi）", "fatal"),
+    ("gsettings", "gsettings", "fatal"),
+    ("xdotool", "xdotool", "fatal"),
+    ("certutil", "certutil（libnss3-tools）", "warning"),
+    ("xwininfo", "x11-utils（xwininfo）", "warning"),
+)
 
 DependencyChecker = Callable[[str], bool]
 CaStatusChecker = Callable[[Any], dict[str, Any]]
@@ -39,6 +63,37 @@ def _default_playwright_chromium_checker(project_root: Path) -> bool:
     return any(path.is_dir() and path.name.startswith("chromium") for path in browser_root.iterdir())
 
 
+def _playwright_install_command() -> str:
+    """Playwright 安装指引按平台条件化（Linux 用 shell 语法，非 PowerShell）。"""
+    if is_linux():
+        return LINUX_PLAYWRIGHT_INSTALL_COMMAND
+    return PLAYWRIGHT_INSTALL_COMMAND
+
+
+def _default_linux_dependency_checker(name: str) -> bool:
+    if name == "gi_atspi":
+        return _system_python_has_atspi()
+    return shutil.which(name) is not None
+
+
+def _system_python_has_atspi() -> bool:
+    """gi/Atspi 可用性：venv 永不导入 gi（Global Constraint），优先探测系统 python。"""
+    for candidate in ("/usr/bin/python3", sys.executable):
+        if not candidate:
+            continue
+        try:
+            proc = subprocess.run(
+                [candidate, "-c", "import gi,gi.repository.Atspi"],
+                capture_output=True,
+                timeout=10,
+            )
+        except OSError:
+            continue
+        if proc.returncode == 0:
+            return True
+    return False
+
+
 class StartupSelfCheckService:
     """按程序版本记录一次启动自检结果，避免每次启动都执行耗时检查。"""
 
@@ -50,6 +105,8 @@ class StartupSelfCheckService:
         dependency_checker: DependencyChecker | None = None,
         ca_status_checker: CaStatusChecker | None = None,
         playwright_chromium_checker: PlaywrightChromiumChecker | None = None,
+        a11y_switch_factory: Callable[[], Any] | None = None,
+        linux_dependency_checker: Callable[[str], bool] | None = None,
     ) -> None:
         self.project_root = Path(project_root).resolve()
         self.state_relative_path = Path(state_relative_path)
@@ -58,6 +115,10 @@ class StartupSelfCheckService:
         self._ca_status_checker = ca_status_checker
         self._playwright_chromium_checker = (
             playwright_chromium_checker or _default_playwright_chromium_checker
+        )
+        self._a11y_switch_factory = a11y_switch_factory
+        self._linux_dependency_checker = (
+            linux_dependency_checker or _default_linux_dependency_checker
         )
 
     def get_status(self, config: Any) -> dict[str, Any]:
@@ -115,6 +176,8 @@ class StartupSelfCheckService:
         items: list[dict[str, Any]] = []
         items.append(self._check_python_runtime())
         items.extend(self._check_dependencies())
+        if is_linux():
+            items.append(self._check_a11y_switch())
         items.extend(self._check_config_files())
         items.extend(self._check_storage_paths(config))
         items.append(self._check_database(config))
@@ -136,6 +199,8 @@ class StartupSelfCheckService:
         )
 
     def _check_dependencies(self) -> list[dict[str, Any]]:
+        if is_linux():
+            return self._check_linux_dependencies()
         dependencies = [
             ("fastapi", "FastAPI", "fatal"),
             ("uvicorn", "Uvicorn", "fatal"),
@@ -159,6 +224,70 @@ class StartupSelfCheckService:
                 )
             )
         return items
+
+    def _check_linux_dependencies(self) -> list[dict[str, Any]]:
+        """Linux 依赖项：缺失时给出统一 apt 指引（spec §5.7 最小适配集）。"""
+        items = []
+        for name, label, severity in _LINUX_DEPENDENCIES:
+            ok = bool(self._linux_dependency_checker(name))
+            items.append(
+                self._item(
+                    key=f"dependency_linux_{name}",
+                    group="runtime",
+                    label=f"{label} 依赖",
+                    ok=ok,
+                    severity=severity,
+                    message="已安装可用" if ok else "未检测到",
+                    action="" if ok else f"请执行：{LINUX_DEPENDENCY_APT_GUIDANCE}",
+                )
+            )
+        return items
+
+    def _check_a11y_switch(self) -> dict[str, Any]:
+        """Linux：无障碍开关为关时置位并告知 Orca 朗读（spec §5.5，V4 结论）。
+
+        任务结束后不自动恢复开关（用户可能连续跑多个任务；频繁翻开关会反复触发
+        老进程不物化问题）；Orca 可用 systemctl --user mask orca.service 抑制。
+        """
+        switch = (
+            self._a11y_switch_factory()
+            if self._a11y_switch_factory is not None
+            else LinuxA11ySwitch()
+        )
+        try:
+            changed = bool(switch.ensure_enabled())
+        except Exception as exc:
+            return self._item(
+                key="a11y_switch",
+                group="runtime",
+                label="无障碍开关",
+                ok=False,
+                severity="warning",
+                message=f"无法读取或置位系统无障碍开关：{exc}",
+                action="请检查 gsettings 是否可用，或在系统设置中手动开启无障碍后重试。",
+            )
+        if changed:
+            message = (
+                "已代改系统无障碍开关：微信控件树读取需要该开关。"
+                "置位后屏幕阅读器 Orca 可能被系统拉起并朗读屏幕，"
+                "如受影响可执行 systemctl --user mask orca.service 抑制（不影响采集）。"
+            )
+            return self._item(
+                key="a11y_switch",
+                group="runtime",
+                label="无障碍开关",
+                ok=True,
+                severity="info",
+                message=message,
+            )
+        return self._item(
+            key="a11y_switch",
+            group="runtime",
+            label="无障碍开关",
+            ok=True,
+            severity="info",
+            message="系统无障碍开关已开启，微信控件树可正常读取。",
+        )
 
     def _check_config_files(self) -> list[dict[str, Any]]:
         files = [
@@ -258,6 +387,11 @@ class StartupSelfCheckService:
         proxy = getattr(config, "proxy", None)
         confdir = Path(getattr(proxy, "confdir", self.project_root / ".mitmproxy"))
         ca_cert_path = Path(getattr(proxy, "ca_cert_path", confdir / "mitmproxy-ca-cert.cer"))
+        ca_install_guide = CA_INSTALL_GUIDE
+        if is_linux():
+            # Windows 形态的 .cer 配置在 Linux 按同目录 .pem 解析（spec §5.6）。
+            ca_cert_path = ca_cert_path.with_suffix(".pem")
+            ca_install_guide = LINUX_CA_INSTALL_GUIDE
         ca_status = self._ca_status_checker(config) if self._ca_status_checker else {}
         ca_file_exists = bool(ca_status.get("caFileExists", ca_cert_path.is_file()))
         ca_installed = bool(ca_status.get("projectCertificateInstalled", False))
@@ -278,7 +412,7 @@ class StartupSelfCheckService:
                 ok=ca_file_exists,
                 severity="warning",
                 message=self._display_path(ca_cert_path) if ca_file_exists else "未检测到项目 CA 证书",
-                action=CA_INSTALL_GUIDE if not ca_file_exists else "",
+                action=ca_install_guide if not ca_file_exists else "",
             ),
             self._item(
                 key="mitm_ca_installed",
@@ -287,7 +421,7 @@ class StartupSelfCheckService:
                 ok=ca_installed,
                 severity="warning",
                 message="已安装当前项目 CA 证书" if ca_installed else "系统中未确认安装当前项目 CA 证书",
-                action=CA_INSTALL_GUIDE if not ca_installed else "",
+                action=ca_install_guide if not ca_installed else "",
             ),
         ]
 
@@ -301,7 +435,7 @@ class StartupSelfCheckService:
             ok=ok,
             severity="warning",
             message=self._display_path(browser_root) if ok else "未检测到项目目录下的 Chromium",
-            action=PLAYWRIGHT_INSTALL_COMMAND if not ok else "",
+            action=_playwright_install_command() if not ok else "",
         )
 
     def _item(
@@ -370,6 +504,8 @@ class StartupSelfCheckService:
 
 __all__ = [
     "CA_INSTALL_GUIDE",
+    "LINUX_CA_INSTALL_GUIDE",
+    "LINUX_DEPENDENCY_APT_GUIDANCE",
     "PLAYWRIGHT_INSTALL_COMMAND",
     "SELF_CHECK_STATE_RELATIVE_PATH",
     "StartupSelfCheckService",

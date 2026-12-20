@@ -48,7 +48,7 @@ from src.services.archive.offline_cache_job_service import (
     OfflineCacheJobService,
 )
 from src.services.capture.capture_runtime_factory import CaptureRuntimeFactory
-from src.services.capture.platform_runtime import build_window_runtime_factory
+from src.services.capture.platform_runtime import build_window_runtime_factory, is_linux
 from src.services.history.history_query_service import HistoryQueryService
 from src.services.history.history_clear_service import HistoryClearService
 from src.services.main_flow.main_flow_models import MainFlowCommand
@@ -2122,12 +2122,29 @@ def _format_system_proxy_snapshot_for_message(snapshot: ProxySnapshot) -> str:
         return "已关闭"
 
     if snapshot.server.strip():
-        return snapshot.server.strip()
+        server = snapshot.server.strip()
+        formatted = _format_linux_proxy_server_for_message(server)
+        return formatted if formatted is not None else server
 
     if snapshot.auto_config_url.strip():
         return f"PAC：{snapshot.auto_config_url.strip()}"
 
     return "已开启（未配置代理地址）"
+
+
+def _format_linux_proxy_server_for_message(server: str) -> str | None:
+    """Linux gsettings 快照编码（http=host:port;https=host:port）转人类可读串。
+
+    非 Linux 编码形态返回 None（Windows server 原样透传）。
+    """
+    if "http=" not in server and "https=" not in server:
+        return None
+    parts: list[str] = []
+    for segment in server.split(";"):
+        key, _, value = segment.strip().partition("=")
+        if key and value:
+            parts.append(f"{key.upper()}：{value}")
+    return "；".join(parts) if parts else None
 
 
 def _set_system_proxy_payload(backend: DevBackendContext, *, enabled: bool) -> dict[str, Any]:
@@ -2886,7 +2903,19 @@ def _register_archive_cache_routes(app: FastAPI, backend: Any) -> None:
             )
 
 
+LINUX_CA_STORE_PATH_DISPLAY = "~/.pki/nssdb（NSS 信任库）"
+
+
+def _linux_ca_store() -> Any:
+    """惰性构造 Linux NSS CA 存储（测试可 monkeypatch 注入）。"""
+    from src.modules.system.linux_ca_store import LinuxCaStore
+
+    return LinuxCaStore()
+
+
 def _ca_certificate_status_payload(backend: DevBackendContext) -> dict[str, Any]:
+    if is_linux():
+        return _linux_ca_certificate_status_payload(backend)
     config = backend.runtime.config
     ca_path = _resolve_project_path(backend, config.proxy.ca_cert_path)
     list_payload = _list_mitm_ca_certificates_payload(backend)
@@ -2937,6 +2966,50 @@ def _ca_certificate_status_payload(backend: DevBackendContext) -> dict[str, Any]
         "projectCertificate": project_certificate,
         "projectCertificateInstalled": installed,
         "certificates": normalized_certificates,
+    }
+
+
+def _linux_ca_certificate_status_payload(backend: DevBackendContext) -> dict[str, Any]:
+    """Linux CA 状态：.pem 文件 + NSS 库安装态（spec §5.7 最小适配集）。"""
+    ca_path = _resolve_project_path(backend, backend.runtime.config.proxy.ca_cert_path)
+    pem_path = ca_path.with_suffix(".pem")
+    ca_file_exists = pem_path.is_file()
+    try:
+        installed = bool(_linux_ca_store().is_installed())
+        store_error = ""
+    except Exception as exc:
+        installed = False
+        store_error = str(exc)
+
+    if installed:
+        status = "installed"
+        label = "CA 证书已安装"
+        message = "项目 CA 证书已安装到 NSS 信任库。"
+    elif ca_file_exists:
+        status = "file-present"
+        label = "CA 文件存在，证书未安装"
+        message = "已找到项目 CA 证书文件（.pem），但 NSS 信任库中未安装。"
+    else:
+        status = "missing"
+        label = "CA 证书文件不存在"
+        message = f"未找到 CA 证书文件：{pem_path}"
+    if store_error:
+        message = f"{message}；读取 NSS 信任库失败：{store_error}"
+
+    return {
+        "ok": not store_error,
+        "status": status,
+        "installed": installed,
+        "label": label,
+        "message": message,
+        "currentCaPath": str(pem_path),
+        "currentCaRelativePath": _project_relative_path(backend, pem_path),
+        "caFileExists": ca_file_exists,
+        "storePath": LINUX_CA_STORE_PATH_DISPLAY,
+        "storeCertificateCount": 1 if installed else 0,
+        "projectCertificate": None,
+        "projectCertificateInstalled": installed,
+        "certificates": [],
     }
 
 
@@ -3032,6 +3105,8 @@ def _list_mitm_ca_certificates_payload(backend: DevBackendContext) -> dict[str, 
 
 
 def _install_ca_certificate_payload(backend: DevBackendContext) -> dict[str, Any]:
+    if is_linux():
+        return _linux_install_ca_certificate_payload(backend)
     ca_path = _resolve_project_path(backend, backend.runtime.config.proxy.ca_cert_path)
     relative_ca_path = _project_relative_path(backend, ca_path)
     if not ca_path.is_file():
@@ -3107,7 +3182,64 @@ def _install_ca_certificate_payload(backend: DevBackendContext) -> dict[str, Any
     return status_payload
 
 
+def _linux_install_ca_certificate_payload(backend: DevBackendContext) -> dict[str, Any]:
+    """Linux CA 安装：certutil NSS 命令序列封装在 LinuxCaStore（spec §5.6/§5.7）。"""
+    ca_path = _resolve_project_path(backend, backend.runtime.config.proxy.ca_cert_path)
+    pem_path = ca_path.with_suffix(".pem")
+    relative_ca_path = _project_relative_path(backend, pem_path)
+    if not pem_path.is_file():
+        return {
+            "ok": False,
+            "status": "missing",
+            "installed": False,
+            "label": "CA 证书文件不存在",
+            "message": f"无法安装，未找到 CA 证书文件：{pem_path}",
+            "currentCaPath": str(pem_path),
+            "currentCaRelativePath": relative_ca_path,
+            "storePath": LINUX_CA_STORE_PATH_DISPLAY,
+        }
+
+    store = _linux_ca_store()
+    try:
+        if store.is_installed():
+            return {
+                "ok": True,
+                "status": "already-installed",
+                "installed": True,
+                "label": "CA 证书已安装",
+                "message": "项目 CA 证书已存在于 NSS 信任库，无需重复安装。",
+                "currentCaPath": str(pem_path),
+                "currentCaRelativePath": relative_ca_path,
+                "storePath": LINUX_CA_STORE_PATH_DISPLAY,
+            }
+        store.install(pem_path)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "status": "install-failed",
+            "installed": False,
+            "label": "CA 证书安装失败",
+            "message": f"安装 CA 证书失败：{exc}",
+            "currentCaPath": str(pem_path),
+            "currentCaRelativePath": relative_ca_path,
+            "storePath": LINUX_CA_STORE_PATH_DISPLAY,
+        }
+
+    return {
+        "ok": True,
+        "status": "installed",
+        "installed": True,
+        "label": "CA 证书已安装",
+        "message": "CA 证书已安装到 NSS 信任库。",
+        "currentCaPath": str(pem_path),
+        "currentCaRelativePath": relative_ca_path,
+        "storePath": LINUX_CA_STORE_PATH_DISPLAY,
+    }
+
+
 def _delete_mitm_ca_certificates_payload(backend: DevBackendContext, payload: dict[str, Any]) -> dict[str, Any]:
+    if is_linux():
+        return _linux_delete_mitm_ca_certificates_payload()
     raw_thumbprints = payload.get("thumbprints") if isinstance(payload, dict) else None
     thumbprints = _normalize_thumbprints(raw_thumbprints)
     if not thumbprints:
@@ -3152,6 +3284,46 @@ def _delete_mitm_ca_certificates_payload(backend: DevBackendContext, payload: di
     result["remainingCertificates"] = refreshed.get("certificates", [])
     result["remainingCertificateCount"] = len(result["remainingCertificates"])
     return result
+
+
+def _linux_delete_mitm_ca_certificates_payload() -> dict[str, Any]:
+    """Linux CA 清理：NSS 按项目昵称删除（LinuxCaStore.uninstall），忽略 Windows 指纹参数。
+
+    spec §5.6：任务结束不自动卸载 CA；此端点保留为用户手动清理入口。
+    """
+    store = _linux_ca_store()
+    try:
+        if not store.is_installed():
+            return {
+                "ok": True,
+                "status": "not-installed",
+                "deletedCount": 0,
+                "skippedCount": 0,
+                "deleted": [],
+                "skipped": [],
+                "message": "NSS 信任库中不存在项目 CA 证书，无需删除。",
+            }
+        store.uninstall()
+    except Exception as exc:
+        return {
+            "ok": False,
+            "status": "delete-failed",
+            "deletedCount": 0,
+            "skippedCount": 1,
+            "deleted": [],
+            "skipped": [{"thumbprint": "", "reason": str(exc)}],
+            "message": f"删除 CA 证书失败：{exc}",
+        }
+
+    return {
+        "ok": True,
+        "status": "deleted",
+        "deletedCount": 1,
+        "skippedCount": 0,
+        "deleted": [{"thumbprint": "", "storePath": LINUX_CA_STORE_PATH_DISPLAY}],
+        "skipped": [],
+        "message": "已从 NSS 信任库删除项目 CA 证书。",
+    }
 
 
 def _proxy_connection_test_payload(backend: DevBackendContext) -> dict[str, Any]:
