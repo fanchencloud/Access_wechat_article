@@ -158,12 +158,23 @@ Linux 设计：
 - **V1** Atspi text 接口向搜一搜 entry 插入中文文本（`insert_text`/`set_text`）。
 - **V2** 主页滚动手段：Atspi scroll-to 组件 / xdotool 滚轮 / 键盘 PageDown， whichever 与现有滚动参数（wheel_steps 等）语义最接近。
 - **V3** XTest/xdotool 向 Qt 主窗口发键盘事件能否唤起搜一搜（决定 G2 全自动 vs 半自动）。
-- **V4** Orca 抑制手段（systemd user 单元 mask 等）。
+- ~~V4~~ **已验证 ✅**（2026-12-20）：Orca 由 systemd **user** 单元 `orca.service` 拉起（父进程 `systemd --user`；GNOME A11ySettings 守护与 gsettings 开关联动）。`systemctl --user mask orca.service` + `stop` 后 Orca 退出，且**控件树仍完整物化**（重跑 V9 脚本节点数与日期命中完全一致）——Chromium a11y 由开关/AT-SPI 总线驱动，而非 Orca。实施：LinuxA11ySwitch 置位开关后可 mask/stop Orca（采集不受影响、不再朗读屏幕），还原用 unmask；C2 缓解手段成立，R3 兜底告知降级为可选。
 - ~~V5~~ **已验证 ✅**：公开参数 + Chrome UA 重请求 → 200 完整 HTML。
 - **V6** 公众号主页列表强制刷新通路：主页窗口无"重新加载"按钮；候选：下拉刷新手势模拟（xdotool 拖拽）、滚到底部分页、重开主页窗口后抓列表 API。影响"新文章判定"的精度（见 R6）。
 - **V7** 关标签操作：AT-SPI 标签条 close 按钮定位与 press。
 - **V8** C1 的"老进程不物化"处理：置位开关后如何让用户窗口重生（提示手动重开 / V3 成功后自动重开）。
-- **V9**（评审轮新增）公众号主页 AT-SPI 树是否含日期组/日期文本与"余下 N 篇"展开入口：Windows reader 依赖"日期组 → 文章卡片"结构与日期文本节点（article_card_reader.py:102,215-231）、home_scan_service.py:222-237 展开逻辑；spike 只报告了标题/阅读/点赞/坐标，未记录日期有无。决定 Linux 日期过滤（ArticleDateFilter、date_seek_scroll_steps_range）可行性；若无日期，按 §10「先验证再定」把降级选项带回用户复选。
+- ~~V9~~ **已验证 ✅**（2026-12-20 直播验证，lhktzb「走进老河口统战」主页）：树中**有**日期组，结构为 `section`（日期组）→ `paragraph`（日期文本）+ `button`(文章卡片)。日期文本两种形态：7 天内显示 `星期X`、更早显示 `M月D日`——**均不带年份**，reader 需推断年份（跨年边界需处理）。卡片 button 的 name 为「标题 阅读 赞」拼接（数字间以 U+2006/U+2004/U+2005 特殊空格分隔），子节点为封面 `section` 与标题 `section`（含 ￼ 图片占位符）；**日期段落位于树深度 13–14**（遍历深度上限需 ≥14）。**无"余下 N 篇"入口**：Windows 的展开逻辑（home_scan_service.py:222-237）在 Linux 无对应物，加载更多靠滚动 + 懒加载（列表尾部有"正在加载..."文本）。头部字段同样可读：公众号名（`走进老河口统战` section）、功能介绍 paragraph、"11篇原创内容"、"全部/文章" page tab、"已关注/私信/搜索/更多操作/查看头像" button。结构样例（摘自 v9_dump.txt）：
+
+  ```text
+  [section] '￼￼' (784, 1483, 352, 249)           ← 日期组
+    [paragraph] '12月12日' (784, 1483, 352, 33)   ← 日期文本（7 天内为 '星期五' 等星期形态）
+      [static] '12月12日' (798, 1494, 48, 15)
+    [button] '弦歌汇雅韵\xa0同心启新程——我市举办各界人士迎新春音乐会 阅读 246 赞 6' (784, 1515, 352, 217)  ← 文章卡片
+      [section] '￼' (784, 1515, 352, 151)          ← 封面区
+      [section] '弦歌汇雅韵\xa0同心启新程——我市举办各界人士迎新春音乐会￼' (784, 1665, 352, 67)  ← 标题区
+  ```
+
+  结论：日期过滤可行，Linux reader 按"日期组 → 卡片"结构对齐 Windows 设计（article_card_reader.py:102,215-231 语义可映射）；§10 的降级复选不再需要。
 - **V10**（评审轮新增）AT-SPI 读取/点击是否要求窗口聚焦/可见（spike 当时未记录焦点状态）；若需要，验证 Wayland+XWayland 下 `xdotool windowactivate` 可行性（防焦点偷取限制）。
 
 ## 7. 风险
