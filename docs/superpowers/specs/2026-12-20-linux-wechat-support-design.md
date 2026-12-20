@@ -155,14 +155,14 @@ Linux 设计：
 
 ## 6. 待验证项（实施前小 spike，全部列入计划）
 
-- **V1** Atspi text 接口向搜一搜 entry 插入中文文本（`insert_text`/`set_text`）。
+- ~~V1~~ **已验证 ✅**（2026-12-20 直播验证）：Atspi text 接口路径**不可用**——搜一搜 entry `is_editable_text=False`，`insert_text`/`set_text_contents`/`delete_text` 调用返回成功但静默无效（UI 不变）。**实际有效路径是 xdotool 键盘合成（XTEST）**：① **获焦**——用 AT-SPI 实时 rect 坐标程序化点击 entry（`xdotool mousemove`+`click 1`）成功获得键盘焦点（`windowactivate` 单独不转移焦点到 entry；此前点击失败系窗口移动后坐标过期）；② `xdotool type` 中英文混合输入有效（实测「聚焦test」完整落入）；③ `xdotool key Return` 成功执行搜索。结论：Task 14 搜一搜 automator 走**坐标点击获焦 + xdotool type/Return** 路径；atspi_ops.py 现有 `insert-text` op 对搜一搜 entry 无效，Task 14 需替换为坐标点击+键盘合成。
 - ~~V2~~ **已验证 ✅**（2026-12-20）：三手段实测——① Atspi `Component.scroll_to_point(Atspi.CoordType.WINDOW, x, y)`（注意参数序为 type 在前）返回 True 但视口零移动（截图前后全同），无效；② xdotool 滚轮（`click 5`，遮挡区与未遮挡条带共 38 次）零移动，无效（XWayland/WeChatAppEx 不接受合成滚轮事件）；③ **键盘 `Page_Down` 有效**：实测约 610px/步（≈一个视口），连按 5 步触底即触发懒加载（卡片 10→20）。结论：Task 9 scroller 以 Page_Down 循环为主手段，终止条件用"卡片计数不再增长"（懒加载停），像素换算仅作诊断参考；**发键事件需目标窗口持键盘焦点**（xdotool `windowactivate` 先行，见 V10）。End 键未单独确认（PageDown 循环已足够）。
-- **V3** XTest/xdotool 向 Qt 主窗口发键盘事件能否唤起搜一搜（决定 G2 全自动 vs 半自动）。
+- ~~V3~~ **已验证 ✅**（2026-12-20 直播验证）：向 Qt 主窗口（X11 键盘事件，`windowactivate` 先行）发 `xdotool key ctrl+f` **能唤起搜一搜**——① 搜一搜已开时置顶；② **搜一搜关闭时重新打开**（手动关闭→Ctrl+F→弹出确认）。结论：**G2 可全自动**（零人工）——Ctrl+F 唤起搜一搜 → 坐标点击 entry 获焦 → type 账号名 → Enter → 坐标点击账号结果（V1 链路全部验证），无需降级半自动。主窗口无 AT-SPI 树（C3），但 XTest 键盘事件对其同样有效。
 - ~~V4~~ **已验证 ✅**（2026-12-20）：Orca 由 systemd **user** 单元 `orca.service` 拉起（父进程 `systemd --user`；GNOME A11ySettings 守护与 gsettings 开关联动）。`systemctl --user mask orca.service` + `stop` 后 Orca 退出，且**控件树仍完整物化**（重跑 V9 脚本节点数与日期命中完全一致）——Chromium a11y 由开关/AT-SPI 总线驱动，而非 Orca。实施：LinuxA11ySwitch 置位开关后可 mask/stop Orca（采集不受影响、不再朗读屏幕），还原用 unmask；C2 缓解手段成立，R3 兜底告知降级为可选。
 - ~~V5~~ **已验证 ✅**：公开参数 + Chrome UA 重请求 → 200 完整 HTML。
 - **V6** 公众号主页列表强制刷新通路：主页窗口无"重新加载"按钮；候选：下拉刷新手势模拟（xdotool 拖拽）、滚到底部分页、重开主页窗口后抓列表 API。影响"新文章判定"的精度（见 R6）。
 - ~~V7~~ **已验证 ✅**（2026-12-20）：标签条在**文章窗口标题栏区**：`page tab list` → 嵌套 panel 链 → `page tab`（tab 名 = 文章标题）；**close 按钮（`button name='关闭'`，actions=2，`do_action(0)`=press）仅存在于活动标签**——非活动标签在树中无 close 子节点，关非活动标签须先对其 `page tab` `do_action(0)` 激活；关闭后窗口回到剩余标签，主页窗口（并行 frame）不受影响。**C10 修正**：文章实际打开在**新的 WeChatAppEx 窗口**（独立 frame，自带标签条与"重新加载/后退/前进"按钮），而非"同窗口新标签页"；主页窗口与文章窗口是并列 frame。
-- **V8** C1 的"老进程不物化"处理：置位开关后如何让用户窗口重生（提示手动重开 / V3 成功后自动重开）。
+- ~~V8~~ **已验证 ✅**（2026-12-20 直播验证）：**无需重启微信**。直播中微信进程在开关置位前已启动（老进程），但置位后：新开的搜一搜/主页窗口（WeChatAppEx 为每个新窗口派生**独立渲染进程**、新 pid）均**完整物化可读**（entry/搜索按钮/账号结果按钮/日期组卡片全可读）；老进程主窗口 frame（聊天列表）亦可读。C1 的"老进程不物化"对 G2/主页采集通路不构成障碍——这些通路操作的都是新开的 WeChatAppEx 窗口（新渲染进程，读到已置位的开关）。结论：产品置位开关后直接操作即可，**无需提示用户重启微信或手动重开窗口**。
 - ~~V9~~ **已验证 ✅**（2026-12-20 直播验证，lhktzb「走进老河口统战」主页）：树中**有**日期组，结构为 `section`（日期组）→ `paragraph`（日期文本）+ `button`(文章卡片)。日期文本两种形态：7 天内显示 `星期X`、更早显示 `M月D日`——**均不带年份**，reader 需推断年份（跨年边界需处理）。卡片 button 的 name 为「标题 阅读 赞」拼接（数字间以 U+2006/U+2004/U+2005 特殊空格分隔），子节点为封面 `section` 与标题 `section`（含 ￼ 图片占位符）；**日期段落位于树深度 13–14**（遍历深度上限需 ≥14）。**无"余下 N 篇"入口**：Windows 的展开逻辑（home_scan_service.py:222-237）在 Linux 无对应物，加载更多靠滚动 + 懒加载（列表尾部有"正在加载..."文本）。头部字段同样可读：公众号名（`走进老河口统战` section）、功能介绍 paragraph、"11篇原创内容"、"全部/文章" page tab、"已关注/私信/搜索/更多操作/查看头像" button。结构样例（摘自 v9_dump.txt）：
 
   ```text
