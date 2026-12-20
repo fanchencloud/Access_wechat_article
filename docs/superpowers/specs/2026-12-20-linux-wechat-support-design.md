@@ -156,12 +156,12 @@ Linux 设计：
 ## 6. 待验证项（实施前小 spike，全部列入计划）
 
 - **V1** Atspi text 接口向搜一搜 entry 插入中文文本（`insert_text`/`set_text`）。
-- **V2** 主页滚动手段：Atspi scroll-to 组件 / xdotool 滚轮 / 键盘 PageDown， whichever 与现有滚动参数（wheel_steps 等）语义最接近。
+- ~~V2~~ **已验证 ✅**（2026-12-20）：三手段实测——① Atspi `Component.scroll_to_point(Atspi.CoordType.WINDOW, x, y)`（注意参数序为 type 在前）返回 True 但视口零移动（截图前后全同），无效；② xdotool 滚轮（`click 5`，遮挡区与未遮挡条带共 38 次）零移动，无效（XWayland/WeChatAppEx 不接受合成滚轮事件）；③ **键盘 `Page_Down` 有效**：实测约 610px/步（≈一个视口），连按 5 步触底即触发懒加载（卡片 10→20）。结论：Task 9 scroller 以 Page_Down 循环为主手段，终止条件用"卡片计数不再增长"（懒加载停），像素换算仅作诊断参考；**发键事件需目标窗口持键盘焦点**（xdotool `windowactivate` 先行，见 V10）。End 键未单独确认（PageDown 循环已足够）。
 - **V3** XTest/xdotool 向 Qt 主窗口发键盘事件能否唤起搜一搜（决定 G2 全自动 vs 半自动）。
 - ~~V4~~ **已验证 ✅**（2026-12-20）：Orca 由 systemd **user** 单元 `orca.service` 拉起（父进程 `systemd --user`；GNOME A11ySettings 守护与 gsettings 开关联动）。`systemctl --user mask orca.service` + `stop` 后 Orca 退出，且**控件树仍完整物化**（重跑 V9 脚本节点数与日期命中完全一致）——Chromium a11y 由开关/AT-SPI 总线驱动，而非 Orca。实施：LinuxA11ySwitch 置位开关后可 mask/stop Orca（采集不受影响、不再朗读屏幕），还原用 unmask；C2 缓解手段成立，R3 兜底告知降级为可选。
 - ~~V5~~ **已验证 ✅**：公开参数 + Chrome UA 重请求 → 200 完整 HTML。
 - **V6** 公众号主页列表强制刷新通路：主页窗口无"重新加载"按钮；候选：下拉刷新手势模拟（xdotool 拖拽）、滚到底部分页、重开主页窗口后抓列表 API。影响"新文章判定"的精度（见 R6）。
-- **V7** 关标签操作：AT-SPI 标签条 close 按钮定位与 press。
+- ~~V7~~ **已验证 ✅**（2026-12-20）：标签条在**文章窗口标题栏区**：`page tab list` → 嵌套 panel 链 → `page tab`（tab 名 = 文章标题）；**close 按钮（`button name='关闭'`，actions=2，`do_action(0)`=press）仅存在于活动标签**——非活动标签在树中无 close 子节点，关非活动标签须先对其 `page tab` `do_action(0)` 激活；关闭后窗口回到剩余标签，主页窗口（并行 frame）不受影响。**C10 修正**：文章实际打开在**新的 WeChatAppEx 窗口**（独立 frame，自带标签条与"重新加载/后退/前进"按钮），而非"同窗口新标签页"；主页窗口与文章窗口是并列 frame。
 - **V8** C1 的"老进程不物化"处理：置位开关后如何让用户窗口重生（提示手动重开 / V3 成功后自动重开）。
 - ~~V9~~ **已验证 ✅**（2026-12-20 直播验证，lhktzb「走进老河口统战」主页）：树中**有**日期组，结构为 `section`（日期组）→ `paragraph`（日期文本）+ `button`(文章卡片)。日期文本两种形态：7 天内显示 `星期X`、更早显示 `M月D日`——**均不带年份**，reader 需推断年份（跨年边界需处理）。卡片 button 的 name 为「标题 阅读 赞」拼接（数字间以 U+2006/U+2004/U+2005 特殊空格分隔），子节点为封面 `section` 与标题 `section`（含 ￼ 图片占位符）；**日期段落位于树深度 13–14**（遍历深度上限需 ≥14）。**无"余下 N 篇"入口**：Windows 的展开逻辑（home_scan_service.py:222-237）在 Linux 无对应物，加载更多靠滚动 + 懒加载（列表尾部有"正在加载..."文本）。头部字段同样可读：公众号名（`走进老河口统战` section）、功能介绍 paragraph、"11篇原创内容"、"全部/文章" page tab、"已关注/私信/搜索/更多操作/查看头像" button。结构样例（摘自 v9_dump.txt）：
 
@@ -175,7 +175,7 @@ Linux 设计：
   ```
 
   结论：日期过滤可行，Linux reader 按"日期组 → 卡片"结构对齐 Windows 设计（article_card_reader.py:102,215-231 语义可映射）；§10 的降级复选不再需要。
-- **V10**（评审轮新增）AT-SPI 读取/点击是否要求窗口聚焦/可见（spike 当时未记录焦点状态）；若需要，验证 Wayland+XWayland 下 `xdotool windowactivate` 可行性（防焦点偷取限制）。
+- ~~V10~~ **已验证 ✅**（2026-12-20）：主页窗口置后（`xdotool windowactivate` 切到微信主窗口）时，AT-SPI **读取**（paragraph/卡片计数、节点名、rect）与 **press**（对"展开"link `do_action(0)`，link 名 展开↔收起 翻转生效）与前台完全一致——**读取与点击不要求焦点/可见**，Task 7 guard 在 Linux 可 no-op；`xdotool windowactivate` 在 XWayland 下可靠（returncode 0 且 `_NET_ACTIVE_WINDOW` 随之切换）。但**发键事件（Page_Down 等）要求键盘焦点在目标窗口**（xdotool key 发给焦点窗口），scroller/键盘自动化须先 windowactivate。
 
 ## 7. 风险
 
