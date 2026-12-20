@@ -23,6 +23,10 @@ class X11Window:
     pid: int | None
     width: int
     height: int
+    # 绝对偏移（xwininfo 首组几何的 +X+Y）；Linux finder 组 rect 用。带默认值，
+    # 不破坏既有位置构造。
+    x: int = 0
+    y: int = 0
 
 
 def parse_xwininfo_tree(text: str) -> list[X11Window]:
@@ -38,6 +42,8 @@ def parse_xwininfo_tree(text: str) -> list[X11Window]:
                 pid=None,
                 width=int(match.group(3)),
                 height=int(match.group(4)),
+                x=int(match.group(5)),
+                y=int(match.group(6)),
             )
         )
     return out
