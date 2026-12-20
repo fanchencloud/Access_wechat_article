@@ -138,7 +138,7 @@ test('日期控件使用 Ant Design DatePicker 系列并按筛选模式切换', 
   assert.doesNotMatch(appVue, /<VxeDate(?:Range)?Picker/)
   assert.match(
     appVue,
-    /\.task-volume-body\s*\{[\s\S]*?grid-template-rows:\s*auto repeat\(3, 32px\);/,
+    /\.task-volume-body\s*\{[\s\S]*?grid-template-rows:\s*auto repeat\(4, 32px\);/,
   )
 })
 
@@ -154,7 +154,7 @@ test('task volume rows match the content option height and spacing', () => {
   const downloadOptionRule = appVue.match(/\.download-option\s*\{(?<body>[\s\S]*?)\}/)
 
   assert.ok(volumeBodyRule?.groups?.body)
-  assert.match(volumeBodyRule.groups.body, /grid-template-rows:\s*auto repeat\(3, 32px\);/)
+  assert.match(volumeBodyRule.groups.body, /grid-template-rows:\s*auto repeat\(4, 32px\);/)
   assert.match(volumeBodyRule.groups.body, /align-content:\s*center;/)
   assert.match(volumeBodyRule.groups.body, /gap:\s*7px;/)
   assert.match(volumeBodyRule.groups.body, /padding-top:\s*1px;/)
@@ -176,6 +176,16 @@ test('task volume rows match the content option height and spacing', () => {
   assert.match(downloadOptionsRule.groups.body, /gap:\s*7px;/)
   assert.ok(downloadOptionRule?.groups?.body)
   assert.match(downloadOptionRule.groups.body, /min-height:\s*32px;/)
+})
+
+test('指定记录总量卡片加高后与任务列、状态卡片和日志行高度联动', () => {
+  // 220(卡片) + 14 + 182(内容卡片) + 14 + 70(控制区) = 500 = dashboard 首行；
+  // 500 + 14 + 240(日志行) = 754 保持设计画布总高不变。
+  assert.match(appVue, /\.task-card-volume\s*\{[^}]*height:\s*220px;/)
+  assert.match(appVue, /grid-template-rows:\s*500px 240px;/)
+  assert.match(appVue, /\.status-card\s*\{[^}]*height:\s*500px;/)
+  assert.match(appVue, /\.log-card\s*\{[^}]*height:\s*240px;/)
+  assert.match(appVue, /\.task-volume-body\s*\{[^}]*grid-template-rows:\s*auto repeat\(4, 32px\);/)
 })
 
 test('日期选择弹层跟随页面比例整体缩放', () => {

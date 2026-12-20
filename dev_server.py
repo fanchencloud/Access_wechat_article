@@ -1188,8 +1188,24 @@ def ensure_dev_server_port_available(
             )
 
 
+def _ensure_javascript_mime_type() -> None:
+    """确保 .js 的 MIME 类型是 text/javascript，否则静态资源会被当纯文本。
+
+    背景：Starlette 的 StaticFiles/FileResponse 通过 Python mimetypes 推断
+    Content-Type；mimetypes 会在首次 guess_type 时惰性读取 Windows 注册表，
+    注册表若把 .js 关联到 text/plain 就会覆盖内置映射，浏览器因严格 MIME
+    检查拒绝执行模块脚本 → 页面空白。必须先 init() 让注册表值落地，再显式
+    注册正确类型覆盖它（add_type 幂等；init 只跑一次，之后不会被重读）。
+    """
+    import mimetypes
+
+    mimetypes.init()
+    mimetypes.add_type("text/javascript", ".js")
+
+
 def mount_webview_static_files(app: FastAPI, webview_dir: Path = WEBVIEW_DIR) -> None:
     """让开发后端也能直接返回已经构建好的 Vue 静态页面。"""
+    _ensure_javascript_mime_type()
     index_html = webview_dir / "index.html"
     if not index_html.exists():
         return

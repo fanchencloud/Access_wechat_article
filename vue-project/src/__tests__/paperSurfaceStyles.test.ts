@@ -267,6 +267,7 @@ test('右侧信息卡片标题图标使用统一视觉尺寸', () => {
 
 test('运行日志使用独立阅读底色，纸质纹理和插画不进入文字层', () => {
   const logHeaderRule = extractRule(appVue, '.log-header')
+  const logCardRule = extractRule(appVue, '.log-card')
   const logColumnsRule = extractRule(appVue, '.log-columns')
   const logTableRule = extractRule(appVue, '.log-table')
   const logRowRule = extractRule(appVue, '.log-row')
@@ -274,7 +275,12 @@ test('运行日志使用独立阅读底色，纸质纹理和插画不进入文�
   const logCornerRule = extractRule(appVue, '.log-corner-image')
 
   assert.match(logHeaderRule, /padding-bottom:\s*8px;/)
-  assert.match(logColumnsRule, /height:\s*200px;/)
+  assert.match(logCardRule, /display:\s*flex;/)
+  assert.match(logCardRule, /flex-direction:\s*column;/)
+  assert.match(logCardRule, /height:\s*240px;/)
+  assert.match(logColumnsRule, /flex:\s*1 1 0;/)
+  assert.match(logColumnsRule, /min-height:\s*0;/)
+  assert.doesNotMatch(logColumnsRule, /height:\s*\d+px;/)
   assert.match(logColumnsRule, /margin-top:\s*8px;/)
   assert.match(logColumnsRule, /grid-template-columns:\s*minmax\(0, 1fr\) minmax\(0, 1fr\);/)
   assert.match(logTableRule, /height:\s*100%;/)

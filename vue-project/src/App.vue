@@ -43,6 +43,7 @@ import {
   type ResolvedPywebviewEnvironmentStatus,
 } from './utils/pywebviewStatus'
 import { formatLogMessageSegments, type LogMessageSegment } from './utils/logMessage'
+import { formatLogSectionsForCopy } from './utils/logCopy'
 import {
   canResumeLogAutoFollow,
   isLogScrollNearBottom,
@@ -568,6 +569,18 @@ const systemLogRows = computed<LogDisplayRow[]>(() =>
 const articleTaskLogRows = computed<LogDisplayRow[]>(() =>
   allLogRows.value.filter((row) => isArticleTaskLog(row)),
 )
+// 复制日志按钮反馈：虚拟滚动只渲染可视行，DOM 选区复制覆盖不到全量
+// 日志且滚动即丢失，复制按钮直接读底层行数据（含当前等级筛选结果）。
+const logCopyFeedback = ref<'idle' | 'done' | 'failed'>('idle')
+let logCopyFeedbackTimer: number | undefined
+const hasCopyableLogs = computed(
+  () => systemLogRows.value.length + articleTaskLogRows.value.length > 0,
+)
+const logCopyButtonLabel = computed(() => {
+  if (logCopyFeedback.value === 'done') return '已复制'
+  if (logCopyFeedback.value === 'failed') return '复制失败'
+  return '复制日志'
+})
 
 const statusItems = computed(() => [
   {
@@ -1278,6 +1291,66 @@ async function handleOpenLogFolder() {
   }
 }
 
+function flashLogCopyFeedback(state: 'done' | 'failed') {
+  logCopyFeedback.value = state
+  if (logCopyFeedbackTimer !== undefined) {
+    window.clearTimeout(logCopyFeedbackTimer)
+  }
+  logCopyFeedbackTimer = window.setTimeout(() => {
+    logCopyFeedback.value = 'idle'
+    logCopyFeedbackTimer = undefined
+  }, 2000)
+}
+
+function stopLogCopyFeedbackTimer() {
+  if (logCopyFeedbackTimer !== undefined) {
+    window.clearTimeout(logCopyFeedbackTimer)
+    logCopyFeedbackTimer = undefined
+  }
+  logCopyFeedback.value = 'idle'
+}
+
+async function copyLogTextToClipboard(text: string): Promise<boolean> {
+  // 首选 Clipboard API（pywebview 本地 http 属安全上下文）；受限或
+  // 失败时退回临时 textarea + execCommand（WebView2 权限受限时可用）。
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    // 落入下方兜底。
+  }
+  try {
+    const textarea = document.createElement('textarea')
+    textarea.value = text
+    textarea.setAttribute('readonly', '')
+    textarea.style.position = 'fixed'
+    textarea.style.top = '0'
+    textarea.style.opacity = '0'
+    document.body.appendChild(textarea)
+    textarea.select()
+    const ok = document.execCommand('copy')
+    document.body.removeChild(textarea)
+    return ok
+  } catch {
+    return false
+  }
+}
+
+async function handleCopyLogs() {
+  const text = formatLogSectionsForCopy([
+    { title: '软件活动 / 主流程', rows: systemLogRows.value },
+    { title: '单篇任务', rows: articleTaskLogRows.value },
+  ])
+  if (!text) {
+    flashLogCopyFeedback('failed')
+    return
+  }
+  const ok = await copyLogTextToClipboard(text)
+  flashLogCopyFeedback(ok ? 'done' : 'failed')
+}
+
 onMounted(async () => {
   markHomeDetectionStarting()
   window.addEventListener('pywebviewready', handlePywebviewReady)
@@ -1296,6 +1369,7 @@ watch([systemLogRows, articleTaskLogRows], async () => {
 onBeforeUnmount(() => {
   stopPywebviewStatusRetry()
   stopLogAutoFollowTimer()
+  stopLogCopyFeedbackTimer()
   stopTaskPolling()
   stopHardwarePolling()
   stopUptimeTimer()
@@ -1435,14 +1509,15 @@ onBeforeUnmount(() => {
 
               <div class="task-volume-row task-target-row">
                 <div class="task-control-label">
-                  <label for="target-account">公众号标识（选填，Linux）</label>
+                  <label for="target-account">公众号标识</label>
                 </div>
                 <div class="task-target-control">
                   <AInput
                     id="target-account"
                     v-model:value="taskTargetAccount"
                     class="task-target-input"
-                    placeholder="微信号或公众号名，如 lhktzb"
+                    placeholder="微信号或公众号名，如 lhktzb；多个用逗号或换行分隔"
+                    title="选填；支持多个标识，用逗号或换行分隔，将按顺序逐个采集"
                     :disabled="taskSettingsLocked"
                     aria-label="公众号标识"
                   />
@@ -1812,6 +1887,14 @@ onBeforeUnmount(() => {
               @change="handleLogSegmentChange"
             />
             <div class="log-actions">
+              <AButton
+                class="log-copy-button"
+                html-type="button"
+                :disabled="!hasCopyableLogs"
+                @click="handleCopyLogs"
+              >
+                <AppIcon icon="fa-regular fa-copy" /> {{ logCopyButtonLabel }}
+              </AButton>
               <AButton class="log-folder-button" html-type="button" @click="handleOpenLogFolder">
                 <AppIcon icon="fa-regular fa-folder-open" /> Open Log Folder
               </AButton>
@@ -2160,7 +2243,8 @@ input:focus-visible {
   --section-gap: 14px;
   display: grid;
   grid-template-columns: 240px 430px 450px 400px;
-  grid-template-rows: 462px 278px;
+  /* 首行加高到 500px 容纳四行控件的指定记录总量卡片，日志行相应缩至 240px，总高保持 754px。 */
+  grid-template-rows: 500px 240px;
   grid-template-areas:
     'sidebar tasks status right'
     'sidebar logs logs right';
@@ -2331,6 +2415,12 @@ input:focus-visible {
   padding: 18px 20px 16px;
 }
 
+/* 指定记录总量卡片含标题和四行控件（1px + 26.4px 标题 + 4×32px 行 + 4×7px 间距 ≈ 183.4px），
+   182px 的默认卡片高度会溢出被 panel 裁剪，这里加高到 220px 完整容纳。 */
+.task-card-volume {
+  height: 220px;
+}
+
 .task-card-content {
   grid-template-columns: 118px minmax(0, 1fr);
   gap: 16px;
@@ -2339,7 +2429,7 @@ input:focus-visible {
 .task-volume-body {
   align-self: stretch;
   display: grid;
-  grid-template-rows: auto repeat(3, 32px);
+  grid-template-rows: auto repeat(4, 32px);
   align-content: center;
   gap: 7px;
   padding-top: 1px;
@@ -3094,7 +3184,8 @@ input:focus-visible {
 .status-card {
   display: grid;
   grid-template-rows: auto minmax(0, 1fr) auto;
-  height: 462px;
+  /* 与 dashboard 首行高度保持一致，任务列加高后状态卡片同步拉伸。 */
+  height: 500px;
   padding: 20px 16px 18px;
 }
 
@@ -3687,7 +3778,10 @@ input:focus-visible {
 
 .log-card {
   grid-area: logs;
-  height: 278px;
+  /* dashboard 日志行缩至 240px；分栏区改用 flex 自适应剩余高度，不再硬编码栏高。 */
+  display: flex;
+  flex-direction: column;
+  height: 240px;
   padding: 18px 22px;
 }
 
@@ -3772,7 +3866,8 @@ input:focus-visible {
   gap: 16px;
 }
 
-.log-folder-button {
+.log-folder-button,
+.log-copy-button {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -3788,15 +3883,24 @@ input:focus-visible {
 }
 
 .log-folder-button:hover,
-.log-folder-button:focus-visible {
+.log-folder-button:focus-visible,
+.log-copy-button:hover:not(:disabled),
+.log-copy-button:focus-visible {
   border-color: rgba(45, 111, 168, 0.28);
   color: var(--blue);
   background: rgba(225, 240, 250, 0.78);
 }
 
-.log-folder-button i {
+.log-folder-button i,
+.log-copy-button i {
   width: 14px;
   text-align: center;
+}
+
+.log-copy-button:disabled {
+  color: var(--ink-muted);
+  background: rgba(245, 247, 250, 0.5);
+  cursor: not-allowed;
 }
 
 .dark .log-tabs {
@@ -3814,14 +3918,17 @@ input:focus-visible {
   background: rgba(38, 58, 86, 0.86);
 }
 
-.dark .log-folder-button {
+.dark .log-folder-button,
+.dark .log-copy-button {
   border-color: rgba(128, 153, 188, 0.18);
   color: #c3d0e2;
   background: rgba(15, 24, 39, 0.48);
 }
 
 .dark .log-folder-button:hover,
-.dark .log-folder-button:focus-visible {
+.dark .log-folder-button:focus-visible,
+.dark .log-copy-button:hover:not(:disabled),
+.dark .log-copy-button:focus-visible {
   color: #8ab9f6;
   background: rgba(38, 58, 86, 0.78);
 }
@@ -3830,7 +3937,9 @@ input:focus-visible {
   position: relative;
   z-index: 1;
   box-sizing: border-box;
-  height: 200px;
+  /* 占据日志卡片内头部之后的全部剩余高度，卡片高度调整时无需同步修改此值。 */
+  flex: 1 1 0;
+  min-height: 0;
   margin-top: 8px;
   display: grid;
   /* 日志左右两栏平分宽度，避免单篇任务栏视觉上压过主流程日志。 */
@@ -3912,6 +4021,10 @@ input:focus-visible {
   font-size: 14px;
   text-shadow: none;
   filter: none;
+  /* 允许手动选中可见日志行复制（全量复制用头部「复制日志」按钮，
+     虚拟滚动下 DOM 选区覆盖不到未渲染行）。 */
+  user-select: text;
+  cursor: text;
 }
 
 .log-row time,
