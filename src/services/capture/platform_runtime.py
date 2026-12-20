@@ -33,6 +33,10 @@ def is_linux() -> bool:
     return platform.system() == "Linux"
 
 
+def is_windows() -> bool:
+    return platform.system() == "Windows"
+
+
 def build_window_runtime_factory(config: AppConfig) -> WindowRuntimeFactory:
     """按平台装配窗口运行时工厂；Windows 分支保持全部默认参数。"""
 

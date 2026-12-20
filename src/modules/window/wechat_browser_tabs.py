@@ -12,6 +12,7 @@ import unicodedata
 from typing import Any, Protocol
 
 from src.modules.window.article_clicker import _post_message_click
+from src.modules.window.wechat_document_reader import list_wechat_document_controls
 from src.modules.window.wechat_home_window_finder import (
     EXPLICIT_HOME_TITLES,
     WECHAT_CHROME_CLASS_MARKER,
@@ -41,11 +42,28 @@ _TEMPORARY_TAB_TITLE_KEYS = {
 }
 _MIN_TRUNCATED_PREFIX_LENGTH = 10
 
+# 原页内恢复点击的候选节点类型与优先级：文章页顶部的公众号名称实测为
+# ButtonControl（round 22），Hyperlink/Text 类型兜底；排除 document 等容器
+# 类型（round 24 教训：同名 Document 会把点击发到页面中心）。
+_ACCOUNT_NAME_CONTROL_TYPE_RANK = {
+    "buttoncontrol": 0,
+    "hyperlinkcontrol": 1,
+    "textcontrol": 2,
+}
+# 名称节点实测 UIA 深度 17（round 22），适配器默认 max_depth=8 不够，单独放宽。
+_RESTORE_SEARCH_MAX_DEPTH = 20
+
 
 class BrowserTabAdapter(Protocol):
     def list_tabs(self) -> list[BrowserTabInfo]: ...
 
-    def close_tab(self, selected: BrowserTabInfo, *, home_window_handle: int) -> None: ...
+    def close_tab(
+        self,
+        selected: BrowserTabInfo,
+        *,
+        home_window_handle: int,
+        restore_account_name: str = "",
+    ) -> None: ...
 
 
 class ArticleTabNotFoundError(RuntimeError):
@@ -152,8 +170,13 @@ class WechatBrowserTabService:
         selected: BrowserTabInfo,
         *,
         home_window_handle: int,
+        restore_account_name: str = "",
     ) -> None:
-        self._adapter.close_tab(selected, home_window_handle=home_window_handle)
+        self._adapter.close_tab(
+            selected,
+            home_window_handle=home_window_handle,
+            restore_account_name=restore_account_name,
+        )
 
     def list_article_tabs(self) -> list[BrowserTabInfo]:
         """返回当前可关闭的微信文章页标签，供诊断工具只读展示和手动关闭。"""
@@ -269,6 +292,7 @@ class UiaWechatBrowserTabAdapter:
         document_page_returner: Callable[[int], None] | None = None,
         document_keyboard_closer: Callable[[int], None] | None = None,
         document_return_timeout_seconds: float = 3.0,
+        document_restore_timeout_seconds: float = 6.0,
         monotonic: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -279,6 +303,8 @@ class UiaWechatBrowserTabAdapter:
         self._document_page_returner = document_page_returner or active_document_closer
         self._document_keyboard_closer = document_keyboard_closer or _post_ctrl_w
         self._document_return_timeout_seconds = max(0.1, float(document_return_timeout_seconds))
+        # 原页内恢复（点击公众号名称）含 SPA 导航+渲染，实测约 2.5s，比 Ctrl+W 慢。
+        self._document_restore_timeout_seconds = max(0.1, float(document_restore_timeout_seconds))
         self._monotonic = monotonic
         self._sleep = sleep
 
@@ -326,15 +352,38 @@ class UiaWechatBrowserTabAdapter:
                 )
         return _deduplicate_tabs(result)
 
-    def close_tab(self, selected: BrowserTabInfo, *, home_window_handle: int) -> None:
+    def close_tab(
+        self,
+        selected: BrowserTabInfo,
+        *,
+        home_window_handle: int,
+        restore_account_name: str = "",
+    ) -> None:
         if normalize_article_title(selected.title) in {
             normalize_article_title(item) for item in EXPLICIT_HOME_TITLES
         }:
             raise RuntimeError("拒绝关闭公众号主页标签")
-        self._require_close_owner_window(selected.owner_handle)
+        owner = self._require_close_owner_window(selected.owner_handle)
 
         if not selected.is_active and not selected.tab_id.startswith("window:"):
             raise RuntimeError("拒绝关闭非活动文章标签，避免 Ctrl+W 关闭错误标签")
+
+        # Windows 搜一搜原页内流程：文章页与公众号主页同属一个 document 标签
+        # （无独立详情页窗口），Ctrl+W 对其无效。传入恢复账号名且文章标签的
+        # 所属窗口就是主页窗口时，改为点击文章页顶部的公众号名称节点原页内
+        # 返回主页；判别式不命中（独立详情窗口/标签页流程）或名称节点缺失时
+        # 回退到原 Ctrl+W 路径，其它调用行为不变。
+        if (
+            restore_account_name
+            and selected.tab_id.startswith("document:")
+            and int(getattr(selected, "owner_handle", 0)) == int(home_window_handle)
+            and self._restore_in_place_document(owner, selected, restore_account_name)
+        ):
+            self._wait_until_document_title_changes(
+                selected,
+                timeout_seconds=self._document_restore_timeout_seconds,
+            )
+            return
 
         # 关闭文章标签统一发给微信内置浏览器窗口，不再调用标签关闭按钮 Invoke、
         # UIA Click、中键点击或 WM_CLOSE，避免误触其它应用或关闭主页窗口。
@@ -343,6 +392,80 @@ class UiaWechatBrowserTabAdapter:
         if selected.tab_id.startswith("document:"):
             self._wait_until_document_title_changes(selected)
         return
+
+    def _restore_in_place_document(
+        self,
+        owner: Any,
+        selected: BrowserTabInfo,
+        account_name: str,
+    ) -> bool:
+        """原页内返回主页：PostMessage 点击文章页顶部的公众号名称节点。
+
+        返回 True 表示点击已发出（标题等待交给调用方）；未找到名称节点或
+        点击失败返回 False，由调用方回退到原 Ctrl+W 路径。
+        """
+        node = self._find_account_name_control(
+            getattr(owner, "control", None), account_name
+        )
+        if node is None:
+            return False
+        rect = rect_to_tuple(_safe_get(node, "BoundingRectangle", None))
+        if not _valid_rect(rect):
+            return False
+        try:
+            _post_message_click(
+                int(selected.owner_handle),
+                (rect[0] + rect[2]) // 2,
+                (rect[1] + rect[3]) // 2,
+            )
+        except Exception:
+            return False
+        return True
+
+    def _find_account_name_control(self, root: Any, account_name: str) -> Any | None:
+        """在文章页 UIA 树中查找名称精确等于公众号账号名的可点击节点。
+
+        按（类型优先级, 最上, 最左）取最优候选，避免命中正文中同名的
+        普通文本；只接受 Button/Hyperlink/Text 类型（容器类型排除）。
+        不做活动文档子树限定：名称节点实测深度 17，与 document 的从属
+        关系未钉死（round 22 假树将其建在 document 兄弟层）；按账号名
+        精确匹配时陈旧标签（别的账号页面）不会命中，全树搜索安全。
+        """
+        expected = normalize_article_title(account_name)
+        if root is None or not expected:
+            return None
+        best: Any | None = None
+        best_key: tuple[int, int, int] | None = None
+        queue: deque[tuple[Any, int]] = deque([(root, 0)])
+        visited = 0
+        while queue and visited < self._max_nodes:
+            control, depth = queue.popleft()
+            visited += 1
+            if depth > 0:
+                control_type = str(
+                    _safe_get(control, "ControlTypeName", "") or ""
+                ).lower()
+                rank = _ACCOUNT_NAME_CONTROL_TYPE_RANK.get(control_type)
+                if rank is not None:
+                    name = normalize_article_title(
+                        str(_safe_get(control, "Name", "") or "")
+                    )
+                    if name == expected:
+                        rect = rect_to_tuple(
+                            _safe_get(control, "BoundingRectangle", None)
+                        )
+                        if _valid_rect(rect):
+                            key = (rank, rect[1], rect[0])
+                            if best_key is None or key < best_key:
+                                best, best_key = control, key
+            if depth >= _RESTORE_SEARCH_MAX_DEPTH:
+                continue
+            try:
+                children = control.GetChildren()
+            except Exception:
+                children = []
+            queue.extend((child, depth + 1) for child in children or [])
+        return best
 
     def _require_close_owner_window(self, owner_handle: int) -> Any:
         owner = next(
@@ -361,9 +484,19 @@ class UiaWechatBrowserTabAdapter:
             raise RuntimeError("文章标签所属微信内置浏览器窗口区域无效，拒绝关闭标签")
         return owner
 
-    def _wait_until_document_title_changes(self, selected: BrowserTabInfo) -> None:
+    def _wait_until_document_title_changes(
+        self,
+        selected: BrowserTabInfo,
+        *,
+        timeout_seconds: float | None = None,
+    ) -> None:
         expected = normalize_article_title(selected.title)
-        deadline = self._monotonic() + self._document_return_timeout_seconds
+        timeout = (
+            self._document_return_timeout_seconds
+            if timeout_seconds is None
+            else max(0.1, float(timeout_seconds))
+        )
+        deadline = self._monotonic() + timeout
         while True:
             current = self.active_tab()
             if current is not None and current.tab_id != selected.tab_id:
@@ -564,33 +697,35 @@ def _is_close_button_control(control: Any) -> bool:
 
 
 def _document_page_tab(owner_handle: int, root: Any) -> BrowserTabInfo | None:
+    """以活动 document 作为当前文档标签（候选中树序最后的标题/rect 有效者）。
+
+    复用的搜一搜窗口可能并存多个 webview：陈旧标签居首（如上一账号
+    快速失败遗留的「xx - 搜一搜」结果页），当前标签在树尾（bjwrsa
+    2026-12-20 复测实证：Win32 z 序确认树尾者宿主 HWND 最顶）。只读
+    首个 document 会把陈旧标签当活动文档——文章页原页内导航后标题
+    信号仍落在陈旧标签上，与基线相同被排除，「确认文章标签打开」
+    12s 超时（未检测到已打开的文章标签）。
+    """
     if root is None:
         return None
-    queue: deque[tuple[Any, int]] = deque([(root, 0)])
-    while queue:
-        control, depth = queue.popleft()
-        control_type = str(_safe_get(control, "ControlTypeName", "") or "").lower()
-        if control_type == "documentcontrol":
-            title = normalize_article_title(str(_safe_get(control, "Name", "") or ""))
-            rect = rect_to_tuple(_safe_get(control, "BoundingRectangle", None))
-            if title and _valid_rect(rect):
-                tab_control = _find_tab_row_for_title(root, title) or control
-                return BrowserTabInfo(
-                    tab_id=f"document:{owner_handle}",
-                    owner_handle=owner_handle,
-                    title=title,
-                    rect=rect,
-                    is_active=True,
-                    control=tab_control,
-                )
-        if depth >= 14:
-            continue
-        try:
-            children = control.GetChildren()
-        except Exception:
-            children = []
-        queue.extend((child, depth + 1) for child in children or [])
-    return None
+    candidates: list[tuple[Any, str, tuple[int, int, int, int]]] = []
+    for document in list_wechat_document_controls(root):
+        title = normalize_article_title(str(_safe_get(document, "Name", "") or ""))
+        rect = rect_to_tuple(_safe_get(document, "BoundingRectangle", None))
+        if title and _valid_rect(rect):
+            candidates.append((document, title, rect))
+    if not candidates:
+        return None
+    document, title, rect = candidates[-1]
+    tab_control = _find_tab_row_for_title(root, title) or document
+    return BrowserTabInfo(
+        tab_id=f"document:{owner_handle}",
+        owner_handle=owner_handle,
+        title=title,
+        rect=rect,
+        is_active=True,
+        control=tab_control,
+    )
 
 
 def _find_tab_row_for_title(root: Any, expected_title: str) -> Any | None:

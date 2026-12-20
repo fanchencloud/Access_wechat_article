@@ -14,13 +14,19 @@ from src.modules.window.article_date_filter import (
 from src.modules.window.article_card_reader import normalize_window_text
 from src.modules.window.linux_home_window_finder import LinuxHomeWindowFindTimeout
 from src.modules.window.window_models import WindowInfo
-from src.services.capture.platform_runtime import is_linux
+from src.services.capture.platform_runtime import is_linux, is_windows
 
 from .main_flow_models import HomeArticleTarget, MainFlowCommand
 
 
 _MAX_STALLED_DATE_SEEKS = 3
 _MAX_MORE_EXPANSIONS_PER_SCAN = 8
+_SEARCH_RESULTS_TITLE_SUFFIX = "搜一搜"
+
+
+def _ends_with_search_results(account_name: str) -> bool:
+    """判断读到的「公众号名」是否是搜一搜结果页标题（如「lhktzb - 搜一搜」）。"""
+    return account_name.endswith(_SEARCH_RESULTS_TITLE_SUFFIX)
 
 
 class HomeScanError(RuntimeError):
@@ -92,11 +98,19 @@ class HomeScanService:
         timeout = float(
             getattr(getattr(self._config, "window", None), "home_find_timeout_seconds", 3.0)
         )
+        # 批量标识（Windows，协调器已把 target_account 换成本轮标识并标记
+        # batch_position）：上一个公众号的主页窗口仍开着且标题同为「微信」，
+        # finder 平票可能误选旧窗口，必须跳过 finder 直接走搜一搜自动化
+        # 逐个重导航（自动化会复用/重导航既有搜一搜窗口，直播 E2E 已验证）。
+        batch_auto_open = is_windows() and int(command.batch_position) > 0
         try:
-            window = self._window_factory.find_home_window(
-                reader=reader,
-                timeout_seconds=timeout,
-            )
+            if batch_auto_open:
+                window = None
+            else:
+                window = self._window_factory.find_home_window(
+                    reader=reader,
+                    timeout_seconds=timeout,
+                )
         except LinuxHomeWindowFindTimeout:
             # 真实 Linux finder 轮询超时未找到窗口时 raise 而非返回 None；
             # G2 钩子必须接管这种情况（E2E 直播实证）。Windows finder
@@ -105,7 +119,7 @@ class HomeScanService:
                 raise
             window = None
         if window is None:
-            window = self._auto_open_linux_home(command, reader=reader, timeout=timeout)
+            window = self._auto_open_home(command, reader=reader, timeout=timeout)
         if window is None:
             raise HomeScanError("未找到公众号主页窗口，请先打开公众号主页")
 
@@ -116,6 +130,31 @@ class HomeScanService:
             raise HomeScanError(f"读取公众号名称失败：{exc}") from exc
         if not account_name:
             raise HomeScanError("未从公众号主页读取到公众号名称")
+        if is_windows() and _ends_with_search_results(account_name):
+            # 搜一搜结果页窗口标题同为「微信」，可能被 finder 当作主页候选选中，
+            # 读到的 account_name 会是「{identifier} - 搜一搜」。有标识时改走
+            # 自动打开（自动化会复用/重导航该窗口）；无标识时给出明确指引。
+            if not command.target_account:
+                raise HomeScanError(
+                    "定位到的窗口是搜一搜搜索结果页，不是公众号主页："
+                    "请关闭该窗口，或手动打开公众号主页窗口后重试"
+                )
+            window = self._auto_open_windows_home(command)
+            if window is None:
+                raise HomeScanError(
+                    "搜一搜未能打开公众号主页：请确认微信已登录或标识有误，"
+                    "也可手动打开公众号主页窗口后重试"
+                )
+            try:
+                home_info = self._read_home_info_after_activation(window)
+                account_name = str(getattr(home_info, "account_name", "") or "").strip()
+            except Exception as exc:
+                raise HomeScanError(f"读取公众号名称失败：{exc}") from exc
+            if not account_name or _ends_with_search_results(account_name):
+                raise HomeScanError(
+                    "搜一搜未能打开公众号主页：请确认微信已登录或标识有误，"
+                    "也可手动打开公众号主页窗口后重试"
+                )
 
         date_filter = ArticleDateFilter.create(
             mode=command.date_filter_mode,
@@ -156,6 +195,16 @@ class HomeScanService:
             self.locate_date_boundary(session)
         return session
 
+    def _auto_open_home(
+        self, command: MainFlowCommand, *, reader: Any, timeout: float
+    ) -> Any:
+        """平台分发自动打开钩子；不适用时返回 None，保持原有报错路径。"""
+        if is_linux():
+            return self._auto_open_linux_home(command, reader=reader, timeout=timeout)
+        if is_windows():
+            return self._auto_open_windows_home(command)
+        return None
+
     def _auto_open_linux_home(
         self, command: MainFlowCommand, *, reader: Any, timeout: float
     ) -> Any:
@@ -182,13 +231,65 @@ class HomeScanService:
             )
         return self._window_factory.find_home_window(reader=reader, timeout_seconds=timeout)
 
-    def _create_search_automator(self) -> Any:
+    def _auto_open_windows_home(self, command: MainFlowCommand) -> Any:
+        """G2 Windows：填写了目标账号时，经搜一搜 UIA 自动化打开公众号主页。
+
+        钩子不适用（非 Windows 或未填账号）时返回 None，保持原有报错路径；
+        自动打开失败时 raise 带指引的 HomeScanError（Windows 的 Ctrl+F 无效，
+        文案不引用 Linux 的搜一搜快捷键）。Windows 搜一搜流程为原页内导航
+        （无独立主页弹窗），直接返回自动化定位到的窗口，不再重找——重找会在
+        多个「微信」标题窗口间按句柄平票，可能选错窗口。
+        """
+        if not is_windows() or not command.target_account:
+            return None
+        automator = self._create_search_automator(
+            diagnostics=self._automator_diagnostics(command)
+        )
+        if automator is None:
+            return None
+        self._emit(
+            "windows-auto-open",
+            f"正在通过搜一搜自动打开公众号：{command.target_account}",
+        )
+        home_window = automator.open_official_account(command.target_account)
+        if home_window is None:
+            raise HomeScanError(
+                "自动打开公众号失败：请确认微信已登录，"
+                "或手动打开公众号主页窗口后重试"
+            )
+        return home_window
+
+    def _create_search_automator(
+        self, *, diagnostics: Callable[[str, str], None] | None = None
+    ) -> Any:
         """惰性构造搜一搜自动化工具；测试经 search_automator_factory 注入。"""
         if self._search_automator_factory is not None:
             return self._search_automator_factory()
-        from src.modules.window.atspi_search_automator import AtspiSearchAutomator
+        if is_linux():
+            from src.modules.window.atspi_search_automator import AtspiSearchAutomator
 
-        return AtspiSearchAutomator()
+            return AtspiSearchAutomator()
+        if is_windows():
+            from src.modules.window.windows_search_automator import WindowsSearchAutomator
+
+            return WindowsSearchAutomator(diagnostics=diagnostics)
+        return None
+
+    def _automator_diagnostics(
+        self, command: MainFlowCommand
+    ) -> Callable[[str, str], None]:
+        """自动化过程日志转发运行日志：warning 进前台摘要，info 仅详情。
+
+        批量测试 2026-12-20 复盘：automator 内部失败原因（下拉框/结果页/
+        卡片/主页加载哪个环节）此前只写模块日志，runtime 日志看不到，
+        用户侧只剩一句「自动打开公众号失败」无法归因。
+        """
+        account = str(command.target_account or "")
+
+        def emit(level: str, message: str) -> None:
+            self._emit("auto-open-diagnostics", message, level=level, account=account)
+
+        return emit
 
     def _read_home_info_after_activation(self, window: WindowInfo) -> Any:
         """读取主页身份前先激活窗口，避免 Chromium 未暴露可读 DocumentControl。"""

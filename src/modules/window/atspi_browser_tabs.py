@@ -170,7 +170,15 @@ class AtspiWechatBrowserTabAdapter:
 
     # ---------- 关闭侧 ----------
 
-    def close_tab(self, selected: BrowserTabInfo, *, home_window_handle: int) -> None:
+    def close_tab(
+        self,
+        selected: BrowserTabInfo,
+        *,
+        home_window_handle: int,
+        restore_account_name: str = "",
+    ) -> None:
+        # restore_account_name 仅 Windows 搜一搜原页内流程使用（点击公众号
+        # 名称原页内返回主页）；Linux 标签走 frame reload+close，忽略该参数。
         if normalize_article_title(selected.title) in {
             normalize_article_title(title) for title in HOME_WINDOW_TITLES
         }:

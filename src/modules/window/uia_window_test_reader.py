@@ -39,6 +39,10 @@ _NON_TITLE_TEXT = frozenset(
 
 _MORE_ARTICLES_PATTERN = re.compile(r"^余下\s*(\d+)\s*篇$")
 
+# 日期组内的文章卡片类型：独立主页窗口是 GroupControl；搜一搜原页内主页是
+# ButtonControl（name 聚合标题+阅读/赞，子树内含标题 TextControl）。两种都接受。
+_DATE_GROUP_CARD_CONTROL_TYPES = frozenset({"groupcontrol", "buttoncontrol"})
+
 # 这些限制只控制单次 UIA 结构扫描范围，不属于用户可调的业务参数。
 _DATE_LIST_TAIL_PROBE_LIMIT = 8
 _DATE_GROUP_SCAN_LIMIT = 256
@@ -495,7 +499,7 @@ def _article_cards_from_date_group(
     while current is not None and len(cards) < _ARTICLE_CARD_GROUP_LIMIT:
         if (
             str(_safe_get(current, "ControlTypeName", "") or "").lower()
-            == "groupcontrol"
+            in _DATE_GROUP_CARD_CONTROL_TYPES
             and _valid_rect(
                 rect_to_tuple(_safe_get(current, "BoundingRectangle", None))
             )
@@ -625,7 +629,7 @@ def _date_group_header_from_control(
     if (
         article_card is None
         or str(_safe_get(article_card, "ControlTypeName", "") or "").lower()
-        != "groupcontrol"
+        not in _DATE_GROUP_CARD_CONTROL_TYPES
         or not _valid_rect(
             rect_to_tuple(_safe_get(article_card, "BoundingRectangle", None))
         )
