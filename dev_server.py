@@ -40,6 +40,7 @@ from src.modules.proxy.capture_buffer import CaptureBuffer
 from src.modules.proxy.mitmproxy_listener import MitmproxyListener, MitmproxyListenerError
 from src.modules.proxy.proxy_state import ProxySnapshot, proxy_points_to
 from src.modules.request.chrome_headers import build_chrome_document_headers
+from src.modules.system.linux_system_proxy import LinuxSystemProxy
 from src.modules.system.windows_system_proxy import WindowsSystemProxy
 from src.services.archive.archive_delete_service import ArchiveDeleteService
 from src.services.archive.archive_excel_export_service import ArchiveExcelExportService
@@ -2090,7 +2091,9 @@ def _set_diagnostic_mitm_payload(backend: DevBackendContext, *, enabled: bool) -
 
 def _system_proxy_controller(backend: DevBackendContext) -> Any:
     if backend.system_proxy is None:
-        backend.system_proxy = WindowsSystemProxy()
+        backend.system_proxy = (
+            LinuxSystemProxy() if is_linux() else WindowsSystemProxy()
+        )
     return backend.system_proxy
 
 
