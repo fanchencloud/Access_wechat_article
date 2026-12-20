@@ -1064,9 +1064,32 @@ class InitialContentStorageHueyService:
                     duration_seconds=time.monotonic() - step_started,
                 )
 
+                # 标题确认不等于 HTML 已过代理：立即关标签会让缓冲区以空
+                # 结果冻结（2026-12-20 bjwrsa 批量测试两篇文章零捕获实证）。
+                wait_for_capture = getattr(attempt, "wait_for_capture", None)
+                if callable(wait_for_capture):
+                    publish("正在等待文章捕获...")
+                    step_started = time.monotonic()
+                    captured = bool(
+                        wait_for_capture(
+                            timeout_seconds=settings.capture_wait_timeout_seconds
+                        )
+                    )
+                    append_step(
+                        "等待捕获",
+                        "文章内容已经过代理捕获"
+                        if captured
+                        else "等待捕获超时：未收到文章内容，关闭标签兜底",
+                        duration_seconds=time.monotonic() - step_started,
+                    )
+
                 publish("正在关闭文章标签...")
                 step_started = time.monotonic()
-                tabs.close_article_tab(article_tab, home_window_handle=target.home_window_handle)
+                tabs.close_article_tab(
+                    article_tab,
+                    home_window_handle=target.home_window_handle,
+                    restore_account_name=target.account_name,
+                )
                 tab_closed = True
                 append_step(
                     "关闭标签",
@@ -1161,6 +1184,7 @@ class InitialContentStorageHueyService:
                         tabs.close_article_tab(
                             article_tab,
                             home_window_handle=target.home_window_handle,
+                            restore_account_name=target.account_name,
                         )
                     except Exception:
                         pass
@@ -1302,9 +1326,32 @@ class InitialContentStorageHueyService:
                 cells=[{"label": "标签名", "value": str(getattr(article_tab, "title", ""))}],
             )
 
+            # 标题确认不等于 HTML 已过代理：立即关标签会让缓冲区以空
+            # 结果冻结（2026-12-20 bjwrsa 批量测试两篇文章零捕获实证）。
+            wait_for_capture = getattr(attempt, "wait_for_capture", None)
+            if callable(wait_for_capture):
+                publish("正在等待文章捕获...")
+                step_started = time.monotonic()
+                captured = bool(
+                    wait_for_capture(
+                        timeout_seconds=settings.capture_wait_timeout_seconds
+                    )
+                )
+                append_step(
+                    "等待捕获",
+                    "文章内容已经过代理捕获"
+                    if captured
+                    else "等待捕获超时：未收到文章内容，关闭标签兜底",
+                    duration_seconds=time.monotonic() - step_started,
+                )
+
             publish("正在关闭文章标签...")
             step_started = time.monotonic()
-            tabs.close_article_tab(article_tab, home_window_handle=target.home_window_handle)
+            tabs.close_article_tab(
+                article_tab,
+                home_window_handle=target.home_window_handle,
+                restore_account_name=target.account_name,
+            )
             tab_closed = True
             append_step(
                 "关闭标签",
@@ -1474,7 +1521,11 @@ class InitialContentStorageHueyService:
                 foreground_lease.__exit__(None, None, None)
             if article_tab is not None and not tab_closed:
                 try:
-                    tabs.close_article_tab(article_tab, home_window_handle=target.home_window_handle)
+                    tabs.close_article_tab(
+                        article_tab,
+                        home_window_handle=target.home_window_handle,
+                        restore_account_name=target.account_name,
+                    )
                 except Exception:
                     pass
             if attempt is not None and not attempt_finished:

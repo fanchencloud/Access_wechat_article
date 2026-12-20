@@ -28,6 +28,7 @@ class SingleCaptureSettings:
     capture_config: dict[str, Any]
     ready_timeout_seconds: float
     result_timeout_seconds: float
+    capture_wait_timeout_seconds: float
     title_timeout_seconds: float
     title_poll_initial_interval_seconds: float
     title_poll_max_interval_seconds: float
@@ -44,6 +45,7 @@ class SingleCaptureSettings:
                 "host": config.proxy.host,
                 "port": config.proxy.port,
                 "confdir": str(config.proxy.confdir),
+                "ca_cert_path": str(config.proxy.ca_cert_path),
                 "ssl_insecure": config.proxy.ssl_insecure,
                 "ready_timeout_seconds": config.mitm_capture.ready_timeout_seconds,
                 "capture_timeout_seconds": capture_timeout,
@@ -51,6 +53,9 @@ class SingleCaptureSettings:
             },
             ready_timeout_seconds=config.mitm_capture.ready_timeout_seconds,
             result_timeout_seconds=config.mitm_capture.result_timeout_seconds,
+            # 文章标签确认后等待文章内容经过代理的最长时间；复用
+            # mitm_capture.capture_timeout_seconds 语义（READY 后等待捕获）。
+            capture_wait_timeout_seconds=capture_timeout,
             title_timeout_seconds=config.window.article_open_timeout_seconds,
             title_poll_initial_interval_seconds=(
                 config.window.article_title_poll_initial_interval_seconds
@@ -89,6 +94,7 @@ class CaptureTabs(Protocol):
         selected: BrowserTabInfo,
         *,
         home_window_handle: int,
+        restore_account_name: str = "",
     ) -> None: ...
 
 
@@ -186,12 +192,24 @@ class SingleArticleCaptureService:
                 message=f"已派发点击并确认文章打开：{click_result.method}",
             )
 
+            # 标题确认不等于 HTML 已过代理：子进程句柄没有等待接口时跳过，
+            # 进程内句柄先等捕获再关标签（与 Huey 前台流程一致）。
+            wait_for_capture = getattr(attempt, "wait_for_capture", None)
+            if callable(wait_for_capture):
+                _set_runtime_action(runtime_state, "等待文章捕获")
+                wait_for_capture(
+                    timeout_seconds=settings.capture_wait_timeout_seconds
+                )
+
             _set_runtime_action(runtime_state, "关闭文章标签")
             close_started = time.monotonic()
             try:
                 self._tabs.close_article_tab(
                     article_tab,
                     home_window_handle=home_window.handle,
+                    # Windows 搜一搜原页内流程靠公众号名称节点原页内返回主页；
+                    # 独立详情窗口/标签页流程的判别式不命中，行为不变。
+                    restore_account_name=getattr(refreshed_target, "account_name", ""),
                 )
             except Exception as exc:
                 _record_runtime_stage(
@@ -261,6 +279,7 @@ class SingleArticleCaptureService:
                     self._tabs.close_article_tab(
                         article_tab,
                         home_window_handle=home_window.handle,
+                        restore_account_name=getattr(refreshed_target, "account_name", ""),
                     )
                 except Exception:
                     pass

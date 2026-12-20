@@ -6,6 +6,7 @@ import socket
 from threading import Thread
 import time
 from typing import Any, Mapping
+from urllib.parse import urlparse
 
 from src.modules.proxy.capture_buffer import CaptureBuffer
 from src.modules.proxy.wechat_request_matcher import WechatRequestMatcher
@@ -16,7 +17,12 @@ class MitmproxyListenerError(RuntimeError):
 
 
 class WechatArticleCaptureAddon:
-    """mitmproxy addon：只把文章主请求和 HTML 写入内存缓冲区。"""
+    """mitmproxy addon：文章主请求和 HTML 写入缓冲区，全量流量写诊断。
+
+    未匹配流量此前零痕迹：捕获失败时无法区分「流量没到代理（客户端绕过
+    系统代理/TUN 接管）」「到了但 TLS 失败（CA 未受信）」与「到了但匹配
+    器拒绝」。request/error 钩子把 host+path 记入缓冲区诊断，明细截断。
+    """
 
     def __init__(self, *, buffer: CaptureBuffer, matcher: WechatRequestMatcher) -> None:
         self._buffer = buffer
@@ -27,6 +33,7 @@ class WechatArticleCaptureAddon:
         if request is None:
             return
         url = str(getattr(request, "pretty_url", "") or getattr(request, "url", "") or "")
+        _record_traffic_quietly(self._buffer, url)
         headers = _headers_mapping(getattr(request, "headers", None))
         match = self._matcher.match_reference(
             url,
@@ -70,6 +77,40 @@ class WechatArticleCaptureAddon:
             request_summary=match.reference.to_request_summary(),
         )
         self._buffer.record_html(match.html, request_summary=match.request_summary)
+
+    def error(self, flow: Any) -> None:
+        """记录 TLS/握手等流程错误：客户端不信任 MITM CA 时 flow 在此失败。"""
+        request = getattr(flow, "request", None)
+        url = (
+            str(getattr(request, "pretty_url", "") or getattr(request, "url", "") or "")
+            if request is not None
+            else ""
+        )
+        try:
+            host, path = _url_host_path(url)
+            self._buffer.record_traffic(host=host or "unknown", path=path, error=True)
+        except Exception:
+            pass
+
+
+def _record_traffic_quietly(buffer: CaptureBuffer, url: str) -> None:
+    """诊断记录失败绝不能影响捕获主链路。"""
+    try:
+        host, path = _url_host_path(url)
+        buffer.record_traffic(host=host, path=path)
+    except Exception:
+        pass
+
+
+def _url_host_path(url: str) -> tuple[str, str]:
+    """提取 host+path（不含查询串）；兼容 CONNECT 的裸 host:port 形态。"""
+    text = str(url or "").strip()
+    if not text:
+        return ("", "")
+    if "://" in text:
+        parsed = urlparse(text)
+        return ((parsed.hostname or ""), (parsed.path or ""))
+    return (text.split(":", 1)[0].strip(), "")
 
 
 class MitmproxyListener:

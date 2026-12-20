@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import platform
 from typing import Any
 
 from src.config.app_config import AppConfig
 from src.modules.processes.process_launcher import MultiprocessingProcessLauncher
+from src.modules.system.windows_ca_store import WindowsCaStore
 from src.modules.system.windows_system_proxy import WindowsSystemProxy
 from src.services.capture.in_process_mitm_capture_service import (
     InProcessMitmCaptureService,
@@ -61,9 +63,11 @@ class CaptureRuntimeFactory:
             raise RuntimeError(
                 "custom.yaml 已关闭 enable_system_proxy，不能创建真实 MITM 代理控制器"
             )
-        return self._in_process_control_factory(
-            system_proxy_factory=self._system_proxy_factory,
-        )
+        kwargs: dict[str, Any] = {"system_proxy_factory": self._system_proxy_factory}
+        if platform.system() == "Windows":
+            # CA 守卫只在 Windows 生效（服务内也有平台防护，这里显式化装配意图）。
+            kwargs["windows_ca_store_factory"] = WindowsCaStore
+        return self._in_process_control_factory(**kwargs)
 
     def create_single_article_service(
         self,
