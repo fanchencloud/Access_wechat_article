@@ -12,6 +12,7 @@ from src.modules.window.article_date_filter import (
     parse_target_published_date,
 )
 from src.modules.window.article_card_reader import normalize_window_text
+from src.modules.window.linux_home_window_finder import LinuxHomeWindowFindTimeout
 from src.modules.window.window_models import WindowInfo
 from src.services.capture.platform_runtime import is_linux
 
@@ -91,10 +92,18 @@ class HomeScanService:
         timeout = float(
             getattr(getattr(self._config, "window", None), "home_find_timeout_seconds", 3.0)
         )
-        window = self._window_factory.find_home_window(
-            reader=reader,
-            timeout_seconds=timeout,
-        )
+        try:
+            window = self._window_factory.find_home_window(
+                reader=reader,
+                timeout_seconds=timeout,
+            )
+        except LinuxHomeWindowFindTimeout:
+            # 真实 Linux finder 轮询超时未找到窗口时 raise 而非返回 None；
+            # G2 钩子必须接管这种情况（E2E 直播实证）。Windows finder
+            # 不抛此类型；非 Linux 平台原样传播，行为不变。
+            if not is_linux():
+                raise
+            window = None
         if window is None:
             window = self._auto_open_linux_home(command, reader=reader, timeout=timeout)
         if window is None:

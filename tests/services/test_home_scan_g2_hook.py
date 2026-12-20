@@ -16,10 +16,15 @@ import pytest
 import src.services.main_flow.home_scan_service as home_scan_mod
 from src.services.main_flow.home_scan_service import HomeScanError, HomeScanService
 from src.services.main_flow.main_flow_models import MainFlowCommand
+from src.modules.window.linux_home_window_finder import LinuxHomeWindowFindTimeout
 
 
 class FakeWindowFactory:
-    """按序列返回 find_home_window 结果；序列耗尽后返回 None。"""
+    """按序列返回 find_home_window 结果；序列耗尽后返回 None。
+
+    序列元素为异常实例时 raise 它——真实 Linux finder 轮询超时不返回
+    None 而是 raise LinuxHomeWindowFindTimeout（E2E 直播实证）。
+    """
 
     def __init__(self, windows: list) -> None:
         self._windows = list(windows)
@@ -30,7 +35,12 @@ class FakeWindowFactory:
 
     def find_home_window(self, *, reader, timeout_seconds):
         self.find_calls += 1
-        return self._windows.pop(0) if self._windows else None
+        if not self._windows:
+            return None
+        item = self._windows.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
 
     def create_cursor(self, *, reader, account_name, trace):
         return object()
@@ -128,3 +138,37 @@ def test_linux_auto_open_failure_guidance(monkeypatch):
     assert "登录" in message
     assert "搜一搜" in message
     assert automator.opened == ["lhktzb"]
+
+
+def test_linux_auto_open_takes_over_find_timeout(monkeypatch):
+    """真实 Linux finder 轮询超时 raise 而非返回 None——钩子必须接管。
+
+    E2E 直播实证：旧钩子只处理 None，find raise 时自动打开永远不触发。
+    """
+    monkeypatch.setattr(home_scan_mod, "is_linux", lambda: True)
+    fake_window = SimpleNamespace(handle="12345")
+    window_factory = FakeWindowFactory(
+        [LinuxHomeWindowFindTimeout("查找微信主页窗口超时"), fake_window]
+    )
+    automator = FakeAutomator(object())
+    service = make_service(window_factory, lambda: automator)
+    command = MainFlowCommand(target_count=1, target_account="lhktzb")
+
+    session = service.initialize(command)
+
+    assert automator.opened == ["lhktzb"]
+    assert window_factory.find_calls == 2
+    assert session.window is fake_window
+
+
+def test_windows_find_timeout_not_swallowed(monkeypatch):
+    """Windows 侧 find 抛出的异常原样传播，钩子不接管。"""
+    monkeypatch.setattr(home_scan_mod, "is_linux", lambda: False)
+    opened: list[str] = []
+    window_factory = FakeWindowFactory([LinuxHomeWindowFindTimeout("查找超时")])
+    service = make_service(window_factory, counting_automator_factory(opened))
+    command = MainFlowCommand(target_count=1, target_account="lhktzb")
+
+    with pytest.raises(LinuxHomeWindowFindTimeout):
+        service.initialize(command)
+    assert opened == []
