@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from typing import Any, Mapping
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 import requests
 
@@ -22,6 +22,10 @@ WECHAT_BROWSER_USER_AGENT = (
 
 DIRECT_REQUEST_PROXIES = {"http": None, "https": None}
 WECHAT_ARTICLE_INDEX_URL = "https://mp.weixin.qq.com/s/index.html"
+
+# G4 兜底（spike C7 已验证）：该公开参数组合 + Chrome UA → 200 完整 HTML，
+# 无需微信登录态（key/sessionid 等临时凭据全部剥离）。
+PUBLIC_PARAM_NAMES = frozenset({"__biz", "mid", "idx", "sn", "chksm"})
 
 _SEC_CH_UA = '"Not/A)Brand";v="8", "Chromium";v="126", "Google Chrome";v="126"'
 
@@ -159,6 +163,16 @@ def build_wechat_article_document_headers(
     return headers
 
 
+def build_fallback_document_headers(
+    overrides: Mapping[str, Any] | None = None,
+    *,
+    referer: str | None = None,
+) -> dict[str, str]:
+    """G4 Linux 兜底重请求头：Chrome UA（spec C7，不带微信登录态标识）。"""
+
+    return build_chrome_document_headers(overrides, referer=referer)
+
+
 def build_wechat_json_headers(
     overrides: Mapping[str, Any] | None = None,
     *,
@@ -257,3 +271,21 @@ def _raw_query_value(url: str, name: str) -> str:
         if key.strip().lower() == wanted:
             return value.strip()
     return ""
+
+
+def build_public_params_article_url(url: str) -> str:
+    """只保留已验证的公开参数集（__biz/mid/idx/sn/chksm），其余全删。
+
+    保留原参数顺序与原始编码（不重新 urlencode，避免破坏 sn/chksm 值）；
+    key/sessionid/clicktime 等临时凭据一并剥离（G4 兜底通路）。
+    """
+
+    parsed = urlsplit(str(url or ""))
+    kept = [
+        part
+        for part in parsed.query.split("&")
+        if part and part.partition("=")[0].strip().lower() in PUBLIC_PARAM_NAMES
+    ]
+    return urlunsplit(
+        (parsed.scheme, parsed.netloc, parsed.path, "&".join(kept), "")
+    )

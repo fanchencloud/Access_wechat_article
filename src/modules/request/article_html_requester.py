@@ -8,6 +8,8 @@ from src.domain.enums import CaptureType, TaskStatus
 from src.domain.models import MitmCaptureResult
 from src.modules.request.chrome_headers import (
     DIRECT_REQUEST_PROXIES,
+    build_fallback_document_headers,
+    build_public_params_article_url,
     build_wechat_document_headers,
     direct_requests_get,
 )
@@ -108,6 +110,61 @@ class ArticleHtmlRequester:
             html_source="reference_request",
             request_evidence=evidence,
         )
+
+
+def request_linux_fallback_article_html(
+    reference_url: str,
+    *,
+    timeout_seconds: float,
+    request_get: Callable[..., Any] = direct_requests_get,
+) -> PreparedArticleHtml:
+    """G4 Linux 兜底通路：公开参数 + Chrome UA 直连重请求文章主文档。
+
+    spike C7 已验证该组合 → 200 完整 HTML（无需微信登录态）。捕获失败
+    分支（Linux 平台）调用；异常与证据不携带临时凭据（key/sessionid）。
+    """
+
+    url = normalize_reference_url(reference_url)
+    _validate_reference_url(url)
+    timeout = float(timeout_seconds)
+    if timeout <= 0:
+        raise ValueError("timeout_seconds 必须大于 0")
+
+    public_url = build_public_params_article_url(url)
+    headers = build_fallback_document_headers()
+    try:
+        response = request_get(
+            public_url,
+            headers=headers,
+            timeout=timeout,
+            proxies=DIRECT_REQUEST_PROXIES,
+        )
+        status = int(getattr(response, "status_code", 0) or 0)
+        if not 200 <= status < 300:
+            raise ArticleHtmlRequestError(f"兜底请求失败：HTTP {status}")
+        raw = bytes(getattr(response, "content", b"") or b"")
+        html = _decode_response(raw, getattr(response, "headers", {}))
+    except ArticleHtmlRequestError:
+        raise
+    except Exception as exc:
+        # 不拼接底层异常文本，避免 URL 中凭据泄露到日志或前端。
+        raise ArticleHtmlRequestError(
+            f"兜底请求失败：{type(exc).__name__}"
+        ) from exc
+    if not html.strip():
+        raise ArticleHtmlRequestError("兜底请求成功但响应 HTML 为空")
+
+    return PreparedArticleHtml(
+        html=html,
+        html_source="linux_fallback_request",
+        request_evidence={
+            "fallback_url": public_url,
+            "fallback_response": {
+                "status_code": status,
+                "body_bytes": len(raw),
+            },
+        },
+    )
 
 
 def normalize_reference_url(url: str) -> str:
