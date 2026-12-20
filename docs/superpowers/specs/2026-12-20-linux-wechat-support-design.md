@@ -27,7 +27,7 @@
 
 ### 非目标
 
-- Windows 侧搜一搜自动化（G2 仅 Linux；将来若做，UIA 版另行设计）。
+- Windows 侧搜一搜自动化（G2 仅 Linux；将来若做，UIA 版另行设计）。〔更新 2026-12-20：Windows 版已实现，见 `src/modules/window/windows_search_automator.py`（Win32 枚举 + PostMessage 点击/WM_CHAR 输入，无物理鼠标），不再是延后项。〕
 - 非 GNOME 桌面环境（KDE 等 gsettings 不可用）；纯 Wayland 无 XWayland 的会话（微信窗口不在 X11 上，xwininfo/xprop 不可见）。
 - 其他 Linux 微信构建（3.x、wine/Proton 版）。
 - 把 Windows 现有代码重构成平台接口（方案 B 被否；本设计的"薄分发"不做此事）。
