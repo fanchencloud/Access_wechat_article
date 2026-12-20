@@ -13,6 +13,7 @@ from src.modules.window.article_date_filter import (
 )
 from src.modules.window.article_card_reader import normalize_window_text
 from src.modules.window.window_models import WindowInfo
+from src.services.capture.platform_runtime import is_linux
 
 from .main_flow_models import HomeArticleTarget, MainFlowCommand
 
@@ -76,12 +77,14 @@ class HomeScanService:
         trace: Callable[[dict[str, Any]], None] | None = None,
         sleep: Callable[[float], None] = time.sleep,
         monotonic: Callable[[], float] = time.monotonic,
+        search_automator_factory: Callable[[], Any] | None = None,
     ) -> None:
         self._window_factory = window_factory
         self._config = config
         self._trace = trace
         self._sleep_fn = sleep
         self._monotonic = monotonic
+        self._search_automator_factory = search_automator_factory
 
     def initialize(self, command: MainFlowCommand) -> HomeScanSession:
         reader = self._window_factory.create_reader()
@@ -92,6 +95,8 @@ class HomeScanService:
             reader=reader,
             timeout_seconds=timeout,
         )
+        if window is None:
+            window = self._auto_open_linux_home(command, reader=reader, timeout=timeout)
         if window is None:
             raise HomeScanError("未找到公众号主页窗口，请先打开公众号主页")
 
@@ -141,6 +146,40 @@ class HomeScanService:
         if command.date_filter_mode in {"range", "after"}:
             self.locate_date_boundary(session)
         return session
+
+    def _auto_open_linux_home(
+        self, command: MainFlowCommand, *, reader: Any, timeout: float
+    ) -> Any:
+        """G2：Linux 且填写了目标账号时，经搜一搜自动搜索并打开公众号主页。
+
+        钩子不适用（非 Linux 或未填账号）时返回 None，保持原有报错路径；
+        自动打开失败时 raise 带「登录」「搜一搜」指引的 HomeScanError。
+        Task 13 结论：微信已登录即可，无需重启微信（V8）。
+        """
+        if not is_linux() or not command.target_account:
+            return None
+        automator = self._create_search_automator()
+        if automator is None:
+            return None
+        self._emit(
+            "linux-auto-open",
+            f"正在通过搜一搜自动打开公众号：{command.target_account}",
+        )
+        home_window = automator.open_official_account(command.target_account)
+        if home_window is None:
+            raise HomeScanError(
+                "自动打开公众号失败：请确认微信已登录，"
+                "或手动打开搜一搜（Ctrl+F）后重试；也可以直接手动打开公众号主页窗口"
+            )
+        return self._window_factory.find_home_window(reader=reader, timeout_seconds=timeout)
+
+    def _create_search_automator(self) -> Any:
+        """惰性构造搜一搜自动化工具；测试经 search_automator_factory 注入。"""
+        if self._search_automator_factory is not None:
+            return self._search_automator_factory()
+        from src.modules.window.atspi_search_automator import AtspiSearchAutomator
+
+        return AtspiSearchAutomator()
 
     def _read_home_info_after_activation(self, window: WindowInfo) -> Any:
         """读取主页身份前先激活窗口，避免 Chromium 未暴露可读 DocumentControl。"""
