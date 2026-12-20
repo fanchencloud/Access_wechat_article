@@ -12,22 +12,29 @@ class ProxySnapshot:
     server: str = ""
     bypass: str = ""
     auto_config_url: str = ""
+    # 平台原始代理形态（Linux gsettings 全字段等）；Windows 路径保持 None 以兼容既有 wire。
+    raw: Mapping[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "enabled": self.enabled,
             "server": self.server,
             "bypass": self.bypass,
             "auto_config_url": self.auto_config_url,
         }
+        if self.raw is not None:
+            data["raw"] = dict(self.raw)
+        return data
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ProxySnapshot:
+        raw = data.get("raw")
         return cls(
             enabled=bool(data.get("enabled", False)),
             server=str(data.get("server", "")),
             bypass=str(data.get("bypass", "")),
             auto_config_url=str(data.get("auto_config_url", "")),
+            raw=dict(raw) if raw is not None else None,
         )
 
 
