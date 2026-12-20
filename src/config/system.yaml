@@ -40,7 +40,7 @@ main_flow:
   # 主页滚动：主流程读取文章卡片、日期定位、懒加载和回弹滚动策略。
   home_scroll:
     date_seek_scroll_steps_range: [3, 18]  # [普通收录步长, 日期定位最大步长]；日期定位会按目标日期距离动态放大。
-    scroll_initial_delay_seconds: 0.05  # 每次滚动后，开始读取 UIA 树前的等待时间。
+    scroll_initial_delay_seconds: 0.25  # 每次滚动后，开始读取 UIA 树前的等待时间；覆盖 Chromium 平滑滚动动画，避免读到滚动中途的快照。
     scroll_probe_interval_seconds_range: [0.1, 0.4]  # 页面变化检测轮询区间；当前从 0.1 秒逐步放大到 0.4 秒。
     unchanged_before_bounce_seconds: 0.6  # 滚动后持续无变化达到该时长，则准备触发回弹滚动。
     lazy_load_timeout_seconds: 3.0  # 检测到页面正在加载时，等待新内容出现的最长时间。
