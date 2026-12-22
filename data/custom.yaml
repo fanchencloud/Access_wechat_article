@@ -85,7 +85,7 @@ single_article_task:
 
   # 离线缓存：Playwright 打开文章并生成 index.html + assets 的默认参数。
   offline_cache:
-    enabled_by_default: false  # 是否默认勾选离线归档；具体任务仍以前端当前勾选为准。
+    enabled_by_default: true  # 是否默认勾选离线归档；具体任务仍以前端当前勾选为准。
     max_scroll_seconds: 30.0  # 离线缓存时滚动触发懒加载的最长时间。
     resource_timeout_seconds: 10.0  # 单个资源下载或等待的最长时间。
     max_concurrent_processes: 3  # 离线缓存子进程最大并发数。
