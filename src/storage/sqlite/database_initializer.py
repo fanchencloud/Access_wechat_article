@@ -15,6 +15,47 @@ REQUIRED_TABLES = (
     "awa_public_articles",
 )
 
+# 辅助表（不属于 v2.1 必要表契约）：幂等建表，老库在启动初始化时补建。
+# awa_skipped_articles 记录"无可保存正文"（分享/链接类文章）的跳过结果，
+# 让后续运行在任务预检阶段直接去重，不再重复点击采集。
+AUXILIARY_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS awa_skipped_articles (
+    -- 跳过记录主键。
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+    -- 公众号名称快照；跳过记录不依赖公众号索引存在，故不建外键。
+    account_name TEXT NOT NULL
+        CHECK (trim(account_name) <> ''),
+
+    -- 跳过时用户看到的文章标题（卡片标题快照）。
+    article_title TEXT NOT NULL DEFAULT '',
+
+    -- 跳过时卡片上的发布日期；未识别时为空。
+    published_date TEXT NOT NULL DEFAULT '',
+
+    -- 跳过时捕获到的文章链接；未捕获到为空。
+    article_link TEXT NOT NULL DEFAULT '',
+
+    -- 跳过原因标识，供统计和诊断。
+    skip_reason TEXT NOT NULL DEFAULT '',
+
+    -- 记录创建时间。
+    created_time TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+
+    -- 同账号同标题重复跳过时只刷新该时间。
+    updated_time TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS ux_awa_skipped_articles_account_title
+ON awa_skipped_articles(account_name, article_title);
+"""
+
+
+def ensure_auxiliary_tables(database_path: str | Path) -> None:
+    """幂等补建辅助表；对新建库和已存在的库都可安全调用。"""
+    with sqlite_connection(database_path) as connection:
+        connection.executescript(AUXILIARY_SCHEMA_SQL)
+
 
 class DatabaseInitializationError(DomainError):
     def __init__(self, message: str) -> None:
@@ -69,7 +110,9 @@ class DatabaseInitializer:
     def initialize(self, database_path: str | Path, schema_sql: str) -> Path:
         target = Path(database_path).resolve()
         if target.exists():
-            return validate_database(target)
+            path = validate_database(target)
+            ensure_auxiliary_tables(path)
+            return path
         if not schema_sql.strip():
             raise DatabaseInitializationError("建表 SQL 不能为空")
 
@@ -83,6 +126,7 @@ class DatabaseInitializer:
                 connection.executescript(schema_sql)
             validate_database(temporary)
             os.replace(temporary, target)
+            ensure_auxiliary_tables(target)
             return validate_database(target)
         except Exception as exc:
             if temporary.exists():

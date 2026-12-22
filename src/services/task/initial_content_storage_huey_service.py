@@ -25,12 +25,45 @@ from src.services.task.huey_runtime_queue import (
     ensure_huey_storage_ready,
     runtime_huey_queue_dir,
 )
+from src.storage.repositories.skipped_article_repository import SkippedArticleRepository
+from src.storage.sqlite.connection import sqlite_connection
 
 
 _SAFE_ID_PATTERN = re.compile(r"[^A-Za-z0-9._-]+")
 _ACTIVE_STATUSES = {"running"}
 # 系统代理和 MITM 属于进程级全局资源，所有详情服务实例默认共享同一把锁。
 _PROCESS_FOREGROUND_LOCK = Lock()
+# 关闭文章标签后确认/切回公众号主页标签的等待上限。
+_HOME_TAB_RESTORE_TIMEOUT_SECONDS = 3.0
+
+
+def _capture_home_tab(tabs: Any) -> Any | None:
+    """点击文章卡片前记录当前活动标签（公众号主页）；替身服务缺方法时返回 None。"""
+    capture = getattr(tabs, "capture_home_tab", None)
+    if not callable(capture):
+        return None
+    try:
+        return capture()
+    except Exception:
+        return None
+
+
+def _ensure_home_tab_active(tabs: Any, home_tab: Any) -> bool | None:
+    """关闭文章标签后确认主页标签仍活动，否则切回；无法确认时返回 None。"""
+    if home_tab is None:
+        return None
+    ensure = getattr(tabs, "ensure_home_tab_active", None)
+    if not callable(ensure):
+        return None
+    try:
+        return bool(
+            ensure(
+                home_tab,
+                timeout_seconds=_HOME_TAB_RESTORE_TIMEOUT_SECONDS,
+            )
+        )
+    except Exception:
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -832,6 +865,42 @@ class InitialContentStorageHueyService:
                 update(final)
                 return
 
+            if save.status is TaskStatus.SKIPPED:
+                # 分享/链接类文章无正文可存：按跳过收尾，不计失败；
+                # detailStatus=skipped 让调度器不触发评论/离线归档后置任务。
+                skip_message = str(
+                    getattr(save, "message", "") or "文章无可保存正文，已跳过存储"
+                )
+                self._record_skipped_article(
+                    account_name=account_name,
+                    records=records,
+                    article_link=str(
+                        (capture_result.reference or {}).get("url") or ""
+                    ),
+                )
+                update(
+                    {
+                        **base_result,
+                        "ok": True,
+                        "status": "success",
+                        "phase": "detail",
+                        "detailStatus": "skipped",
+                        "articleSaved": False,
+                        "foregroundDone": True,
+                        "progressCounted": True,
+                        "tabClosed": bool(foreground_result.get("tabClosed", True)),
+                        "message": skip_message,
+                        "tone": "warning",
+                        "captureType": capture_type,
+                        "items": items
+                        + [{"label": "结果", "value": f"已跳过：{skip_message}"}],
+                        "records": records,
+                        "accountName": account_name,
+                        "finishedAt": self._now().strftime("%Y-%m-%d %H:%M:%S"),
+                    }
+                )
+                return
+
             error_message = str(getattr(save, "message", "") or "详情解析或保存失败")
             update(
                 {
@@ -999,6 +1068,7 @@ class InitialContentStorageHueyService:
                 publish("正在启动 MITM 捕获...")
                 step_started = time.monotonic()
                 baseline = tabs.capture_baseline()
+                home_tab = _capture_home_tab(tabs)
                 append_step(
                     "标签基线",
                     "已记录点击前浏览器标签状态",
@@ -1096,6 +1166,14 @@ class InitialContentStorageHueyService:
                     "已发送 Ctrl+W 关闭文章标签",
                     duration_seconds=time.monotonic() - step_started,
                 )
+                restore_state = _ensure_home_tab_active(tabs, home_tab)
+                if restore_state is not None:
+                    append_step(
+                        "切回主页",
+                        "已切回公众号主页标签"
+                        if restore_state
+                        else "未确认主页标签处于活动状态，下次读取主页前将重新激活",
+                    )
 
                 publish("正在停止 MITM 捕获...")
                 step_started = time.monotonic()
@@ -1257,6 +1335,7 @@ class InitialContentStorageHueyService:
             publish("正在启动 MITM 捕获...")
             step_started = time.monotonic()
             baseline = tabs.capture_baseline()
+            home_tab = _capture_home_tab(tabs)
             append_step(
                 "标签基线",
                 "已记录点击前浏览器标签状态",
@@ -1358,6 +1437,14 @@ class InitialContentStorageHueyService:
                 "已发送 Ctrl+W 关闭文章标签",
                 duration_seconds=time.monotonic() - step_started,
             )
+            restore_state = _ensure_home_tab_active(tabs, home_tab)
+            if restore_state is not None:
+                append_step(
+                    "切回主页",
+                    "已切回公众号主页标签"
+                    if restore_state
+                    else "未确认主页标签处于活动状态，下次读取主页前将重新激活",
+                )
 
             publish("正在停止 MITM 捕获...")
             step_started = time.monotonic()
@@ -1469,6 +1556,44 @@ class InitialContentStorageHueyService:
                     saved=saved,
                 )
 
+            if save.status is TaskStatus.SKIPPED:
+                # 分享/链接类文章无正文可存：按跳过收尾，不计失败。
+                skip_message = str(
+                    getattr(save, "message", "") or "文章无可保存正文，已跳过存储"
+                )
+                self._record_skipped_article(
+                    account_name=account_name,
+                    records=records,
+                    article_link=str(
+                        (capture_result.reference or {}).get("url") or ""
+                    ),
+                )
+                append_step(
+                    "解析 HTML 并存储初始内容",
+                    f"{save_elapsed:.3f} 秒",
+                    cells=[
+                        {"label": "结果", "value": f"已跳过：{skip_message}"},
+                    ],
+                )
+                return {
+                    **result,
+                    "ok": True,
+                    "status": "success",
+                    "message": skip_message,
+                    "tone": "warning",
+                    "items": items,
+                    "records": records,
+                    "accountName": account_name,
+                    "captureType": capture_type,
+                    "phase": "detail",
+                    "foregroundDone": True,
+                    "progressCounted": True,
+                    "tabClosed": bool(tab_closed),
+                    "detailStatus": "skipped",
+                    "articleSaved": False,
+                    "totalSeconds": round(time.monotonic() - started_at, 3),
+                }
+
             error_message = str(getattr(save, "message", "") or "初始内容解析保存失败。")
             append_step(
                 "解析 HTML 并存储初始内容",
@@ -1537,6 +1662,42 @@ class InitialContentStorageHueyService:
     def _is_cancelled(self, job_id: str) -> bool:
         with self._lock:
             return str(job_id or "") in self._cancelled_jobs
+
+    def _record_skipped_article(
+        self,
+        *,
+        account_name: str,
+        records: list[dict[str, Any]],
+        article_link: str = "",
+        skip_reason: str = "no_valid_body",
+    ) -> None:
+        """无可保存正文的跳过文章写入跳过记录表，供后续运行预检去重。
+
+        记录失败绝不影响本次任务的跳过结果（吞掉异常）：去重是增强项，
+        不是主链路；缺了它下次只是重复采集一次，而不是任务失败。
+        """
+        account = str(account_name or "").strip()
+        first = dict(records[0]) if records else {}
+        title = _optional_text(first.get("rawTitle")) or _optional_text(
+            first.get("title")
+        )
+        if not account or not title:
+            return
+        published_date = _optional_text(first.get("publishedDate")) or _optional_text(
+            first.get("published_date")
+        )
+        try:
+            with self._write_coordinator.hold():
+                with sqlite_connection(self._database_path) as connection:
+                    SkippedArticleRepository(connection).record_skip(
+                        account_name=account,
+                        article_title=title,
+                        published_date=published_date or "",
+                        article_link=str(article_link or "").strip(),
+                        skip_reason=skip_reason,
+                    )
+        except Exception:
+            return
 
     def _apply_collected_lookup(
         self,
@@ -1629,6 +1790,50 @@ class InitialContentStorageHueyService:
                 "ok": True,
                 "status": "skipped-collected",
                 "message": "检测到本地已采集记录，初始内容存储任务停止。",
+                "tone": "warning",
+                "items": items,
+                "records": records,
+                "accountName": account_name,
+                "collectedLookup": lookup,
+            }
+        # 未命中已采集记录时再查跳过记录：分享/链接类文章没有正文可存，
+        # 上次运行已按跳过入库，这次不再重复点击采集（与"跳过已采集记录"
+        # 同一开关控制）。
+        skip_record = self._lookup_service.find_skip_match(
+            database_path=self._database_path,
+            account_name=account_name,
+            title_fragment=title_fragment,
+            published_date=published_date or "",
+        )
+        if skip_record is not None:
+            lookup.update(
+                {
+                    "matched": True,
+                    "matchedSkipTitle": str(skip_record.get("article_title") or ""),
+                    "matchedSkipReason": str(skip_record.get("skip_reason") or ""),
+                }
+            )
+            items.append(
+                {
+                    "label": "已采集记录校验",
+                    "value": "此前已因无正文跳过，停止任务",
+                    "cells": [
+                        {
+                            "label": "匹配标题",
+                            "value": str(skip_record.get("article_title") or ""),
+                        },
+                        {
+                            "label": "跳过原因",
+                            "value": "分享/链接类文章无正文可保存",
+                        },
+                    ],
+                }
+            )
+            return {
+                **result,
+                "ok": True,
+                "status": "skipped-collected",
+                "message": "该文章此前已因无正文（分享/链接类）被跳过，未重复采集。",
                 "tone": "warning",
                 "items": items,
                 "records": records,

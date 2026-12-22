@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from src.storage.repositories.account_repository import AccountRepository
 from src.storage.repositories.article_repository import ArticleRecord, ArticleRepository
+from src.storage.repositories.skipped_article_repository import SkippedArticleRepository
 from src.storage.sqlite.connection import sqlite_connection
 
 
@@ -90,6 +92,35 @@ class CollectedArticleLookupService:
                 account_name=normalized_account,
                 account_id=account.id,
                 record=record,
+            )
+
+
+    def find_skip_match(
+        self,
+        *,
+        database_path: str | Path,
+        account_name: str,
+        title_fragment: str,
+        published_date: str = "",
+    ) -> dict[str, Any] | None:
+        """按已采集校验同口径查找跳过记录（无可保存正文的分享/链接类文章）。
+
+        跳过表是启动时补建的辅助表；老库尚未补建时按"无记录"处理，不抛错。
+        """
+        with sqlite_connection(database_path, write=False) as connection:
+            table_exists = connection.execute(
+                """
+                SELECT 1
+                FROM sqlite_master
+                WHERE type = 'table' AND name = 'awa_skipped_articles'
+                """
+            ).fetchone()
+            if table_exists is None:
+                return None
+            return SkippedArticleRepository(connection).find_match(
+                account_name=account_name,
+                title_fragment=title_fragment,
+                published_date=published_date,
             )
 
 
