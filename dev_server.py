@@ -2022,6 +2022,16 @@ def _create_diagnostic_mitm_listener(backend: DevBackendContext) -> Any:
             attempt_id="diagnostic-mitm",
         ),
         ready_timeout_seconds=max(0.1, float(config.mitm_capture.ready_timeout_seconds)),
+        shutdown_timeout_seconds=max(
+            0.1,
+            float(
+                getattr(
+                    config.mitm_capture,
+                    "listener_shutdown_timeout_seconds",
+                    3.0,
+                )
+            ),
+        ),
     )
 
 

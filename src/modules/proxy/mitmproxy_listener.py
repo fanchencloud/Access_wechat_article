@@ -144,6 +144,7 @@ class MitmproxyListener:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._master: Any | None = None
         self._thread_error: BaseException | None = None
+        self._stop_requested = False
         self._listen_started_at = 0.0
         self._started_once = False
 
@@ -169,20 +170,38 @@ class MitmproxyListener:
         deadline = self._monotonic() + self._ready_timeout_seconds
         while self._monotonic() < deadline:
             if self._thread_error is not None:
-                self.stop()
-                raise MitmproxyListenerError(f"MITM 监听启动失败：{self._thread_error}")
+                raise MitmproxyListenerError(
+                    f"MITM 监听启动失败：{self._thread_error}"
+                    f"{self._cleanup_after_start_failure()}"
+                )
             if self._thread is not None and not self._thread.is_alive():
                 raise MitmproxyListenerError("MITM 监听线程在 READY 前退出")
             if self._connect_checker(self._host, self._port):
                 return self._listen_started_at
             time.sleep(0.02)
 
-        self.stop()
         raise MitmproxyListenerError(
             f"等待 MITM 监听端口超时：{self._host}:{self._port}"
+            f"{self._cleanup_after_start_failure()}"
         )
 
+    def _cleanup_after_start_failure(self) -> str:
+        """启动失败后的尽力清理；清理异常降级为后缀，绝不掩盖原始失败原因。
+
+        线程一时停不下来（典型：卡在 mitmproxy 冷启动导入）时不视为致命——
+        stop() 已登记 _stop_requested，_serve 会在初始化完成后于绑定端口前
+        自行退出，端口不会被永久占用。
+        """
+        try:
+            self.stop()
+            return ""
+        except Exception as exc:
+            return f"；清理监听线程时：{exc}"
+
     def stop(self) -> None:
+        # 先登记停止请求：即使 shutdown 指令此刻无法送达（线程仍在初始化、
+        # _loop/_master 尚未就绪），_serve 也会在绑定端口前检查该标志退出。
+        self._stop_requested = True
         thread = self._thread
         if thread is None:
             return
@@ -193,7 +212,10 @@ class MitmproxyListener:
                 pass
         thread.join(max(0.0, self._shutdown_timeout_seconds))
         if thread.is_alive():
-            raise MitmproxyListenerError("MITM 监听线程未在截止时间内退出")
+            raise MitmproxyListenerError(
+                f"MITM 监听线程未在截止时间内退出（可能仍在冷启动初始化；"
+                f"已登记停止请求，{self._host}:{self._port} 将在其退出后释放）"
+            )
         self._thread = None
         if self._thread_error is not None:
             error = self._thread_error
@@ -225,6 +247,12 @@ class MitmproxyListener:
                 matcher=WechatRequestMatcher(listen_started_at=self._listen_started_at),
             )
         )
+        if self._stop_requested:
+            # 初始化期间 stop() 已被调用（如冷启动导入过慢导致 READY 超时，
+            # 此刻 shutdown 无法送达）：在绑定端口前直接退出。否则线程会在
+            # 初始化完成后照常 run() 并永久占用端口，之后所有 MITM 启动
+            # （诊断代理/单篇捕获）都报"端口已被占用"（2026-12-22 实证）。
+            return
         await master.run()
 
 
