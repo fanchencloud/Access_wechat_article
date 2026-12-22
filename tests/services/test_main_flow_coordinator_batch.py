@@ -6,7 +6,7 @@
 - 单个公众号失败不中断其余账号；全部失败才整体 failed；部分失败以
   完成态汇报失败清单；
 - 单标识或未填标识保持原语义：异常即整体失败；
-- 文章数量上限（target_count）跨账号累计，达到后不再打开后续账号。
+- 文章数量上限（target_count）是每个公众号各自的上限，跨账号互不占用。
 """
 from __future__ import annotations
 
@@ -62,6 +62,17 @@ class FakeScanner:
 
     def scroll_next(self, session) -> bool:
         return False
+
+
+class MultiArticleScanner(FakeScanner):
+    """每账号一次返回 3 篇不同文章且不触发日期边界，便于验证数量上限。"""
+
+    def scan_visible_targets(self, session):
+        account = str(getattr(session, "account_name", "") or "")
+        return FakeBatch(
+            [FakeTarget(account, f"文章-{index}") for index in range(1, 4)],
+            boundary_reached=False,
+        )
 
 
 class FakeHandle:
@@ -227,14 +238,23 @@ def test_cancel_between_accounts_stops_remaining():
     assert [command.target_account for command in scanner.commands] == ["lhktzb"]
 
 
-def test_target_count_limit_stops_after_first_account():
-    scanner = FakeScanner()
+def test_target_count_limit_applies_per_account():
+    scanner = MultiArticleScanner()
     state, _context = run(
-        MainFlowCommand(target_count=1, target_account="lhktzb,hhttzb"), scanner
+        MainFlowCommand(target_count=2, target_account="lhktzb,hhttzb"), scanner
     )
 
-    # 上限按文章数跨账号累计：第一篇成功后不再打开第二个账号。
-    assert [command.target_account for command in scanner.commands] == ["lhktzb"]
+    # 上限按公众号各自计算：两个账号都打开，各采 2 篇，跨账号互不占用。
+    assert [command.target_account for command in scanner.commands] == ["lhktzb", "hhttzb"]
+    assert state.snapshot()["status"] == "completed"
+    assert state.snapshot()["progressDone"] == 4
+
+
+def test_target_count_limit_stops_single_account_scan():
+    scanner = MultiArticleScanner()
+    state, _context = run(MainFlowCommand(target_count=1), scanner)
+
+    # 单账号同样生效：达到 1 篇后停止继续分发，即使还有可采文章。
     assert state.snapshot()["status"] == "completed"
     assert state.snapshot()["progressDone"] == 1
 
@@ -305,3 +325,49 @@ def test_cancel_terminal_trace():
 
     assert state.snapshot()["status"] == "cancelled"
     assert trace.details("batch-result")[0]["status"] == "cancelled"
+
+
+class CloseRecordingScanner(FakeScanner):
+    """记录扫描器 close_home 钩子调用（账号采集结束关闭主页窗口）。"""
+
+    def __init__(self, fail_accounts: set[str] | None = None) -> None:
+        super().__init__(fail_accounts=fail_accounts)
+        self.closed: list = []
+
+    def close_home(self, session) -> None:
+        self.closed.append(session)
+
+
+def test_close_home_hook_runs_for_every_account():
+    scanner = CloseRecordingScanner()
+    run(MainFlowCommand(target_account="lhktzb,hhttzb"), scanner)
+
+    # 每个账号采集完成后各关闭一次主页窗口。
+    assert len(scanner.closed) == 2
+
+
+def test_close_home_hook_skipped_when_initialize_fails():
+    scanner = CloseRecordingScanner(fail_accounts={"lhktzb"})
+    run(MainFlowCommand(target_account="lhktzb,hhttzb"), scanner)
+
+    # 失败账号 initialize 抛异常、没有会话可关；成功账号照常关闭。
+    assert len(scanner.closed) == 1
+
+
+def test_close_home_failure_does_not_break_run():
+    class FailingCloseScanner(CloseRecordingScanner):
+        def close_home(self, session) -> None:
+            raise RuntimeError("窗口关闭失败")
+
+    scanner = FailingCloseScanner()
+    trace = RecordingTrace()
+    state, _context = run(
+        MainFlowCommand(target_account="lhktzb,hhttzb"), scanner, trace=trace
+    )
+
+    # 关闭失败只记日志，采集结果不受影响。
+    assert state.snapshot()["status"] == "completed"
+    assert [detail.get("error") for detail in trace.details("home-close-failed")] == [
+        "窗口关闭失败",
+        "窗口关闭失败",
+    ]

@@ -82,9 +82,11 @@ class MainFlowService:
                 }:
                     raise MainFlowConflictError(self._active_task_id)
             task_id = f"main-{self._id_factory()}"
+            # target_count 为每个公众号各自的上限；进度条总量按账号数放大。
+            account_count = max(1, len(parse_account_identifiers(command.target_account)))
             state = MainFlowState(
                 task_id=task_id,
-                target_count=command.target_count,
+                target_count=command.target_count * account_count,
                 now=self._now,
             )
             cancel_token = Event()
@@ -325,10 +327,15 @@ class MainFlowService:
         if command.archive_offline:
             offline_label = "离线归档 beta" if command.offline_archive_mode == "beta" else "离线归档"
             content.append(offline_label)
-        count_label = "全部符合条件文章" if command.target_count == 0 else f"{command.target_count} 篇"
         account_count = len(parse_account_identifiers(command.target_account))
         account_label = f"，公众号 {account_count} 个" if account_count > 1 else ""
-        return f"主流程启动：目标 {count_label}{account_label}，开启{'、'.join(content)}"
+        if command.target_count == 0:
+            count_label = "目标 全部符合条件文章"
+        elif account_count > 1:
+            count_label = f"每个公众号 {command.target_count} 篇"
+        else:
+            count_label = f"目标 {command.target_count} 篇"
+        return f"主流程启动：{count_label}{account_label}，开启{'、'.join(content)}"
 
 
 def _event_task_index(event: dict[str, Any]) -> int | str:

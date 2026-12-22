@@ -1483,7 +1483,7 @@ onBeforeUnmount(() => {
               <div class="task-volume-row task-count-row">
                 <div class="task-control-label task-label-with-hint">
                   <label for="page-count">设定任务</label>
-                  <ATooltip title="设为0时遍历日期范围内全部内容" placement="top">
+                  <ATooltip title="每个公众号最多采集的数量；设为 0 时遍历日期范围内全部内容" placement="top">
                     <button
                       class="task-label-hint"
                       type="button"

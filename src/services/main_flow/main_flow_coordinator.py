@@ -49,7 +49,8 @@ class MainFlowCoordinator:
 
         批量语义：单个公众号失败不中断其余账号，全部失败才整体 failed，
         部分失败以完成态汇报失败清单。单标识或未填标识保持原语义：
-        异常即整体失败。文章数量上限（target_count）跨账号累计。
+        异常即整体失败。文章数量上限（target_count）是每个公众号各自
+        的采集上限，跨账号互不占用；0 表示不限。
         """
         state = context.state
         if str(state.snapshot().get("status")) in {"idle", "starting"}:
@@ -57,7 +58,6 @@ class MainFlowCoordinator:
         commands = _account_commands(command)
         total = len(commands)
         failures: list[str] = []
-        limit_reached = False
         # 每轮运行开始：摘要日志去重记忆在此清空（见 main_flow_factory），
         # 详情日志留一条运行边界便于对账。
         self._trace_event(
@@ -68,10 +68,7 @@ class MainFlowCoordinator:
         for index, account_command in enumerate(commands, start=1):
             if context.cancel_token.is_set():
                 break
-            if index > 1 and _target_limit_reached(state, command.target_count):
-                self._trace_event("account-limit-reached", index=index)
-                limit_reached = True
-                break
+            # 数量上限按公众号各自计算：不再因前一账号达到上限而跳过后续账号。
             announce = (
                 self._account_announcer(state, index, total, account_command.target_account)
                 if total > 1
@@ -134,9 +131,7 @@ class MainFlowCoordinator:
             )
             state.complete(message)
         elif state.snapshot().get("status") not in {"failed", "cancelled"}:
-            if limit_reached:
-                message = "主流程结束：已达目标文章数量，停止打开后续公众号"
-            elif total > 1:
+            if total > 1:
                 message = f"主流程结束：{total} 个公众号全部成功"
             else:
                 message = "主流程结束：公众号采集完成"
@@ -167,6 +162,8 @@ class MainFlowCoordinator:
         flow_error: Exception | None = None
         article_error_reported = False
         outcome = _AccountOutcome()
+        # 每个公众号各自的数量上限：以本账号开始时的进度为基线取差值。
+        start_progress_done = int(state.snapshot().get("progressDone") or 0)
         try:
             notify("正在定位公众号主页")
             session = self._scanner.initialize(command)
@@ -175,7 +172,9 @@ class MainFlowCoordinator:
                 state.set_account_name(account_name)
 
             while not context.cancel_token.is_set():
-                if _target_limit_reached(state, command.target_count):
+                if _account_limit_reached(
+                    state, start_progress_done, command.target_count
+                ):
                     break
                 notify("正在识别文章卡片")
                 batch = self._scanner.scan_visible_targets(session)
@@ -185,7 +184,9 @@ class MainFlowCoordinator:
                         break
                     if target.fingerprint in handled_fingerprints:
                         continue
-                    if _target_limit_reached(state, command.target_count):
+                    if _account_limit_reached(
+                        state, start_progress_done, command.target_count
+                    ):
                         break
                     handled_fingerprints.add(target.fingerprint)
                     state.set_task_info(target.title_raw or target.title_display)
@@ -230,8 +231,8 @@ class MainFlowCoordinator:
                     if command.single_task_interval_seconds > 0:
                         self._sleep(command.single_task_interval_seconds)
 
-                if context.cancel_token.is_set() or _target_limit_reached(
-                    state, command.target_count
+                if context.cancel_token.is_set() or _account_limit_reached(
+                    state, start_progress_done, command.target_count
                 ):
                     break
                 if bool(getattr(batch, "boundary_reached", False)):
@@ -258,11 +259,33 @@ class MainFlowCoordinator:
                 self._cancel_handles(handles)
             error_count_before = int(state.snapshot().get("errorCount") or 0)
             self._wait_post_tasks(handles, state, context)
+            self._close_home_session(session, command)
             outcome.error = flow_error
             outcome.article_error_reported = article_error_reported
             outcome.error_count_before_post = error_count_before
             outcome.error_count_after_post = int(state.snapshot().get("errorCount") or 0)
         return outcome
+
+    def _close_home_session(self, session: Any, command: MainFlowCommand) -> None:
+        """该公众号采集任务结束后关闭其主页窗口；失败只记日志，不影响采集结果。
+
+        是否关闭由扫描器决定（只关自动打开的主页，手动打开的保留）；
+        扫描器替身没有 close_home 时直接跳过。
+        """
+
+        if session is None:
+            return
+        close_home = getattr(self._scanner, "close_home", None)
+        if not callable(close_home):
+            return
+        try:
+            close_home(session)
+        except Exception as exc:
+            self._trace_event(
+                "home-close-failed",
+                account=str(command.target_account or "手动主页"),
+                error=str(exc),
+            )
 
     def _account_announcer(
         self,
@@ -381,11 +404,19 @@ def _account_commands(command: MainFlowCommand) -> list[MainFlowCommand]:
     ]
 
 
-def _target_limit_reached(state: Any, target_count: int) -> bool:
+def _account_limit_reached(
+    state: Any, start_progress_done: int, target_count: int
+) -> bool:
+    """本账号采集数是否已达上限：目标数按公众号各自计算，取进度差值。
+
+    start_progress_done 为本账号开始前 state 的 progressDone 基线；
+    差值语义保留了原有计数口径（去重跳过不计，失败计入）。
+    """
     if int(target_count) <= 0:
         return False
     snapshot = state.snapshot()
-    return int(snapshot.get("progressDone") or 0) >= int(target_count)
+    done = int(snapshot.get("progressDone") or 0)
+    return done - int(start_progress_done) >= int(target_count)
 
 
 __all__ = ["MainFlowCoordinator"]

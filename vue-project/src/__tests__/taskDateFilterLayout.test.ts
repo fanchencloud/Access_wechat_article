@@ -210,7 +210,7 @@ test('任务数量使用 Ant Design InputNumber 并保留零值说明浮层', ()
   assert.ok(countRow)
   assert.match(
     countRow[0],
-    /<div class="task-control-label task-label-with-hint">\s*<label for="page-count">设定任务<\/label>[\s\S]*?<ATooltip title="设为0时遍历日期范围内全部内容" placement="top">/,
+    /<div class="task-control-label task-label-with-hint">\s*<label for="page-count">设定任务<\/label>[\s\S]*?<ATooltip title="每个公众号最多采集的数量；设为 0 时遍历日期范围内全部内容" placement="top">/,
   )
   assert.match(card[0], /<AInputNumber/)
   assert.match(card[0], /v-model:value="pageCount"/)
@@ -220,7 +220,7 @@ test('任务数量使用 Ant Design InputNumber 并保留零值说明浮层', ()
   assert.match(card[0], /:controls="true"/)
   assert.match(card[0], /:disabled="taskSettingsLocked"/)
   assert.match(card[0], /<ATooltip/)
-  assert.match(card[0], /title="设为0时遍历日期范围内全部内容"/)
+  assert.match(card[0], /title="每个公众号最多采集的数量；设为 0 时遍历日期范围内全部内容"/)
   assert.match(card[0], /placement="top"/)
   assert.match(card[0], /class="task-label-hint"/)
   assert.match(card[0], /aria-label="设定任务"/)
