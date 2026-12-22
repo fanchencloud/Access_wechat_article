@@ -56,11 +56,73 @@ def _default_dependency_checker(module_name: str) -> bool:
     return importlib.util.find_spec(module_name) is not None
 
 
+PLAYWRIGHT_INSTALLATION_MARKER = "INSTALLATION_COMPLETE"
+# 无头启动 Chromium 所需的两件套；playwright 新版本把 headless shell 独立分发。
+_PLAYWRIGHT_REQUIRED_BROWSER_NAMES = frozenset({"chromium", "chromium-headless-shell"})
+
+
+def _resolve_playwright_browsers_json() -> Path | None:
+    try:
+        import playwright
+
+        return (
+            Path(playwright.__file__).resolve().parent
+            / "driver"
+            / "package"
+            / "browsers.json"
+        )
+    except Exception:
+        return None
+
+
+def _expected_browser_dir_names(*, browsers_json_path: Path | None = None) -> list[str] | None:
+    """当前 Playwright 版本要求安装的浏览器目录名列表；无法判定时返回 None。
+
+    目录命名沿用 driver 约定：name 中的 '-' 替换为 '_' 后拼接 '-' + revision。
+    """
+    path = (
+        browsers_json_path
+        if browsers_json_path is not None
+        else _resolve_playwright_browsers_json()
+    )
+    if path is None:
+        return None
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    names: list[str] = []
+    for browser in data.get("browsers") or []:
+        if not isinstance(browser, dict):
+            continue
+        name = str(browser.get("name") or "")
+        revision = browser.get("revision")
+        if name in _PLAYWRIGHT_REQUIRED_BROWSER_NAMES and revision:
+            names.append(f"{name.replace('-', '_')}-{revision}")
+    return names or None
+
+
 def _default_playwright_chromium_checker(project_root: Path) -> bool:
     browser_root = project_root / ".playwright-browsers"
     if not browser_root.is_dir():
         return False
-    return any(path.is_dir() and path.name.startswith("chromium") for path in browser_root.iterdir())
+    expected = _expected_browser_dir_names()
+    if expected is None:
+        # 无法判定版本要求（如 playwright 未安装）：退回"存在任意 chromium* 目录"，
+        # 避免把依赖缺失误报成浏览器缺失。
+        return any(
+            path.is_dir() and path.name.startswith("chromium")
+            for path in browser_root.iterdir()
+        )
+    # 版本匹配：每个所需浏览器目录都要存在且带 driver 的 INSTALLATION_COMPLETE
+    # 标记。playwright 升级后遗留的旧构建目录（如 1223）不再算通过，否则启动
+    # 自检会放行、直到离线缓存子进程 launch 时才报 Executable doesn't exist。
+    return all(
+        (browser_root / name / PLAYWRIGHT_INSTALLATION_MARKER).is_file()
+        for name in expected
+    )
 
 
 def _playwright_install_command() -> str:
@@ -434,7 +496,11 @@ class StartupSelfCheckService:
             label="Playwright Chromium",
             ok=ok,
             severity="warning",
-            message=self._display_path(browser_root) if ok else "未检测到项目目录下的 Chromium",
+            message=(
+                self._display_path(browser_root)
+                if ok
+                else "未检测到与当前 Playwright 版本匹配且安装完整的 Chromium 浏览器"
+            ),
             action=_playwright_install_command() if not ok else "",
         )
 
