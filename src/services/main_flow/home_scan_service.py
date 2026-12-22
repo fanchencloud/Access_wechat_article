@@ -13,6 +13,7 @@ from src.modules.window.article_date_filter import (
 )
 from src.modules.window.article_card_reader import normalize_window_text
 from src.modules.window.linux_home_window_finder import LinuxHomeWindowFindTimeout
+from src.modules.window.wechat_browser_tabs import close_wechat_window
 from src.modules.window.window_models import WindowInfo
 from src.services.capture.platform_runtime import is_linux, is_windows
 
@@ -68,6 +69,8 @@ class HomeScanSession:
     pending_date_snapshot: Any | None = None
     last_date_snapshot_signature: tuple[Any, ...] = ()
     expanded_more_keys: set[tuple[str, str]] = field(default_factory=set)
+    # 主页窗口是否由本程序自动打开（搜一搜自动化）；采集完成后据此决定是否关闭。
+    auto_opened: bool = False
 
 
 class HomeScanService:
@@ -103,6 +106,7 @@ class HomeScanService:
         # finder 平票可能误选旧窗口，必须跳过 finder 直接走搜一搜自动化
         # 逐个重导航（自动化会复用/重导航既有搜一搜窗口，直播 E2E 已验证）。
         batch_auto_open = is_windows() and int(command.batch_position) > 0
+        auto_opened = False
         try:
             if batch_auto_open:
                 window = None
@@ -120,6 +124,7 @@ class HomeScanService:
             window = None
         if window is None:
             window = self._auto_open_home(command, reader=reader, timeout=timeout)
+            auto_opened = window is not None
         if window is None:
             raise HomeScanError("未找到公众号主页窗口，请先打开公众号主页")
 
@@ -145,6 +150,7 @@ class HomeScanService:
                     "搜一搜未能打开公众号主页：请确认微信已登录或标识有误，"
                     "也可手动打开公众号主页窗口后重试"
                 )
+            auto_opened = True
             try:
                 home_info = self._read_home_info_after_activation(window)
                 account_name = str(getattr(home_info, "account_name", "") or "").strip()
@@ -184,6 +190,7 @@ class HomeScanService:
             command=command,
             date_reader=date_reader,
             snapshot_reader=snapshot_reader,
+            auto_opened=auto_opened,
         )
         self._emit(
             "home-found",
@@ -194,6 +201,29 @@ class HomeScanService:
         if command.date_filter_mode in {"range", "after"}:
             self.locate_date_boundary(session)
         return session
+
+    def close_home(self, session: HomeScanSession) -> None:
+        """该公众号采集任务结束后关闭主页窗口。
+
+        只关闭由本程序自动打开（auto_opened）的主页窗口；用户手动打开的
+        主页保持不动。关闭失败时 raise，由调用方（主流程）决定记日志，
+        不影响已采集结果。
+        """
+
+        if not bool(getattr(session, "auto_opened", False)):
+            return
+        if not is_windows():
+            return
+        handle = int(getattr(session.window, "handle", 0) or 0)
+        if handle <= 0:
+            return
+        method = close_wechat_window(handle)
+        self._emit(
+            "home-closed",
+            f"已关闭公众号主页窗口：{session.account_name}",
+            windowHandle=handle,
+            closeMethod=method,
+        )
 
     def _auto_open_home(
         self, command: MainFlowCommand, *, reader: Any, timeout: float

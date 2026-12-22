@@ -344,3 +344,208 @@ def test_service_forwards_restore_account_name():
         restore_account_name=ACCOUNT_NAME,
     )
     assert adapter.close_calls[-1] == (selected, HOME_HANDLE, ACCOUNT_NAME)
+
+
+class FakeTabListAdapter:
+    """list_tabs/active_tab 可控的标签适配器替身。"""
+
+    def __init__(self, tabs: list[BrowserTabInfo] | None = None):
+        self._tabs = list(tabs or [])
+        self.active: BrowserTabInfo | None = None
+
+    def add(self, tab: BrowserTabInfo) -> None:
+        self._tabs.append(tab)
+
+    def list_tabs(self) -> list[BrowserTabInfo]:
+        return list(self._tabs)
+
+    def active_tab(self) -> BrowserTabInfo | None:
+        return self.active
+
+    def close_tab(
+        self,
+        selected,
+        *,
+        home_window_handle: int,
+        restore_account_name: str = "",
+    ) -> None:
+        return None
+
+
+class SelectPattern:
+    def __init__(self, on_select):
+        self._on_select = on_select
+
+    def Select(self) -> None:
+        self._on_select()
+
+
+class FakeTabControl:
+    def __init__(self, on_select=None):
+        self._on_select = on_select
+
+    def GetSelectionItemPattern(self):
+        return SelectPattern(self._on_select)
+
+
+def make_tab(
+    tab_id: str,
+    title: str,
+    *,
+    owner_handle: int = HOME_HANDLE,
+    rect: tuple = NAME_NODE_RECT,
+    control=None,
+) -> BrowserTabInfo:
+    return BrowserTabInfo(
+        tab_id=tab_id,
+        owner_handle=owner_handle,
+        title=title,
+        rect=rect,
+        is_active=False,
+        control=control,
+    )
+
+
+def make_tab_service(adapter: FakeTabListAdapter, clock: FakeClock | None = None):
+    clock = clock or FakeClock(step=0.05)
+    return WechatBrowserTabService(
+        adapter=adapter, monotonic=clock.monotonic, sleep=clock.sleep
+    )
+
+
+def test_capture_home_tab_returns_active_tab():
+    home = make_tab("document:300", ACCOUNT_NAME)
+    adapter = FakeTabListAdapter([home])
+    adapter.active = home
+
+    assert make_tab_service(adapter).capture_home_tab() is home
+
+
+def test_ensure_home_tab_active_true_when_home_stays_active():
+    # 原页内 document 标签流程：关闭文章后活动标签仍是主页 tab_id，直接命中。
+    home = make_tab("document:300", ACCOUNT_NAME)
+    adapter = FakeTabListAdapter([home])
+    adapter.active = home
+
+    assert make_tab_service(adapter).ensure_home_tab_active(home, timeout_seconds=1.0) is True
+
+
+def test_ensure_home_tab_active_selects_home_via_uia_pattern():
+    article = make_tab("article-tab", ARTICLE_TITLE)
+    adapter = FakeTabListAdapter([article])
+    home_box: list = []
+
+    def _make_home() -> BrowserTabInfo:
+        # BrowserTabInfo 是 frozen dataclass：control 只能在构造时注入，
+        # Select 回调通过 home_box 间接引用主页标签。
+        return make_tab(
+            "home-tab",
+            ACCOUNT_NAME,
+            control=FakeTabControl(
+                on_select=lambda: setattr(adapter, "active", home_box[0])
+            ),
+        )
+
+    home = _make_home()
+    home_box.append(home)
+    adapter.add(home)
+    adapter.active = article
+
+    result = make_tab_service(adapter).ensure_home_tab_active(home, timeout_seconds=1.0)
+
+    assert result is True
+    assert adapter.active is home
+
+
+def test_ensure_home_tab_active_falls_back_to_post_message_click(monkeypatch):
+    # 标签控件不支持 Select 模式时回退 PostMessage 点击标签坐标（无真实鼠标）。
+    article = make_tab("article-tab", ARTICLE_TITLE)
+    home_rect = (1310, 40, 1410, 60)
+    home = make_tab("home-tab", ACCOUNT_NAME, rect=home_rect)
+    adapter = FakeTabListAdapter([home, article])
+    adapter.active = article
+    clicker = RecordingClicker(
+        on_click=lambda handle, x, y: setattr(adapter, "active", home)
+    )
+    monkeypatch.setattr(tabs_module, "_post_message_click", clicker)
+
+    result = make_tab_service(adapter).ensure_home_tab_active(home, timeout_seconds=1.0)
+
+    assert result is True
+    assert clicker.calls == [(HOME_HANDLE, 1360, 50)]
+
+
+def test_ensure_home_tab_active_false_when_home_tab_gone():
+    article = make_tab("article-tab", ARTICLE_TITLE)
+    adapter = FakeTabListAdapter([article])
+    adapter.active = article
+    gone = make_tab("home-tab", ACCOUNT_NAME)
+
+    result = make_tab_service(adapter, clock=FakeClock(step=2.0)).ensure_home_tab_active(
+        gone, timeout_seconds=1.0
+    )
+
+    assert result is False
+
+
+class FakeUser32:
+    """close_wechat_window 的 Win32 替身：记录 WM_CLOSE，IsWindow 跟随开关。"""
+
+    def __init__(self, *, closes_on_wm_close: bool = True):
+        self.window_open = True
+        self._closes_on_wm_close = closes_on_wm_close
+        self.post_calls: list[tuple] = []
+
+    def PostMessageW(self, hwnd, msg, w_param, l_param):
+        self.post_calls.append((hwnd, msg))
+        if self._closes_on_wm_close:
+            self.window_open = False
+        return 1
+
+    def IsWindow(self, hwnd):
+        return 1 if self.window_open else 0
+
+
+def test_close_wechat_window_prefers_wm_close():
+    user32 = FakeUser32()
+
+    method = tabs_module.close_wechat_window(
+        HOME_HANDLE,
+        user32=user32,
+        sleep=lambda _seconds: None,
+        monotonic=FakeClock(step=0.05).monotonic,
+    )
+
+    assert method == "WM_CLOSE"
+    assert user32.post_calls == [(HOME_HANDLE, tabs_module.WM_CLOSE)]
+
+
+def test_close_wechat_window_escalates_to_ctrl_w(monkeypatch):
+    # 微信窗口忽略 WM_CLOSE 时升级到已验证的激活+Ctrl+W 路径。
+    user32 = FakeUser32(closes_on_wm_close=False)
+    monkeypatch.setattr(
+        tabs_module, "_send_ctrl_w_to_foreground", lambda handle: setattr(user32, "window_open", False)
+    )
+
+    method = tabs_module.close_wechat_window(
+        HOME_HANDLE,
+        user32=user32,
+        sleep=lambda _seconds: None,
+        monotonic=FakeClock(step=0.05).monotonic,
+    )
+
+    assert method == "Ctrl+W"
+
+
+def test_close_wechat_window_raises_when_window_survives(monkeypatch):
+    user32 = FakeUser32(closes_on_wm_close=False)
+    monkeypatch.setattr(tabs_module, "_send_ctrl_w_to_foreground", lambda _handle: None)
+
+    with pytest.raises(RuntimeError, match="窗口仍然存在"):
+        tabs_module.close_wechat_window(
+            HOME_HANDLE,
+            user32=user32,
+            timeout_seconds=0.5,
+            sleep=FakeClock(step=5.0).sleep,
+            monotonic=FakeClock(step=5.0).monotonic,
+        )

@@ -25,6 +25,7 @@ from src.modules.window.window_models import BrowserTabInfo
 
 WM_KEYDOWN = 0x0100
 WM_KEYUP = 0x0101
+WM_CLOSE = 0x0010
 VK_CONTROL = 0x11
 VK_W = 0x57
 INPUT_KEYBOARD = 1
@@ -177,6 +178,80 @@ class WechatBrowserTabService:
             home_window_handle=home_window_handle,
             restore_account_name=restore_account_name,
         )
+
+    def capture_home_tab(self) -> BrowserTabInfo | None:
+        """点击文章卡片前记录当前活动标签（即公众号主页所在标签页）。"""
+
+        return self._active_tab()
+
+    def ensure_home_tab_active(
+        self,
+        home_tab: BrowserTabInfo,
+        *,
+        timeout_seconds: float = 3.0,
+    ) -> bool:
+        """关闭文章标签后确认主页标签处于活动状态，否则切回记录的主页标签。
+
+        返回 True 表示已确认/已切回主页标签；找不到主页标签或切换失败时
+        返回 False，由调用方决定提示。Windows 搜一搜原页内流程中主页与
+        文章同属一个 document 标签，原页内恢复后 tab_id 不变，直接命中。
+        """
+
+        deadline = self._monotonic() + max(0.1, float(timeout_seconds))
+        while True:
+            active = self._active_tab()
+            if active is not None and active.tab_id == home_tab.tab_id:
+                return True
+            candidate = self._find_home_tab(home_tab)
+            if candidate is not None and self._select_tab(candidate):
+                active = self._active_tab()
+                if active is not None and active.tab_id == home_tab.tab_id:
+                    return True
+            now = self._monotonic()
+            if now >= deadline:
+                return False
+            self._sleep(min(0.1, max(0.0, deadline - now)))
+
+    def _find_home_tab(self, home_tab: BrowserTabInfo) -> BrowserTabInfo | None:
+        """按 tab_id 精确匹配，失配后按「所属窗口 + 标题」兜底（标题可能已刷新）。"""
+
+        tabs = self._adapter.list_tabs()
+        for item in tabs:
+            if item.tab_id == home_tab.tab_id:
+                return item
+        expected_title = normalize_article_title(home_tab.title)
+        if expected_title:
+            for item in tabs:
+                if (
+                    int(item.owner_handle) == int(home_tab.owner_handle)
+                    and normalize_article_title(item.title) == expected_title
+                ):
+                    return item
+        return None
+
+    def _select_tab(self, tab: BrowserTabInfo) -> bool:
+        """切到指定标签：优先 UIA SelectionItemPattern.Select，回退 PostMessage 点击标签坐标。"""
+
+        control = getattr(tab, "control", None)
+        if control is not None:
+            try:
+                pattern = control.GetSelectionItemPattern()
+                pattern.Select()
+                return True
+            except Exception:
+                pass
+        rect = tuple(getattr(tab, "rect", ()) or ())
+        if len(rect) >= 4 and _valid_rect(tuple(int(value) for value in rect[:4])):
+            try:
+                _post_message_click(
+                    int(tab.owner_handle),
+                    (int(rect[0]) + int(rect[2])) // 2,
+                    (int(rect[1]) + int(rect[3])) // 2,
+                )
+                return True
+            except Exception:
+                pass
+        return False
 
     def list_article_tabs(self) -> list[BrowserTabInfo]:
         """返回当前可关闭的微信文章页标签，供诊断工具只读展示和手动关闭。"""
@@ -813,6 +888,59 @@ class _INPUT(ctypes.Structure):
 def _post_ctrl_w(handle: int) -> None:
     """兼容旧调用名：关闭文章页时发送真实 Ctrl+W 键盘输入。"""
     _send_ctrl_w_to_foreground(handle)
+
+
+def close_wechat_window(
+    handle: int,
+    *,
+    timeout_seconds: float = 2.0,
+    user32: Any | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    monotonic: Callable[[], float] = time.monotonic,
+) -> str:
+    """关闭公众号主页所在的微信内置浏览器窗口。
+
+    先 PostMessage WM_CLOSE（无鼠标、无键盘输入）；微信自定义窗口可能忽略
+    WM_CLOSE，超时未消失时升级到已验证的「激活窗口 + 真实 Ctrl+W」路径。
+    返回实际生效的关闭方式；两种手段后窗口仍存在时 raise。
+    """
+
+    if platform.system() != "Windows":
+        raise OSError("关闭公众号主页窗口仅支持 Windows")
+    hwnd = int(handle or 0)
+    if hwnd <= 0:
+        raise ValueError("主页窗口句柄不能为空")
+    user32 = user32 or ctypes.windll.user32
+    try:
+        user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+    except Exception:
+        pass
+    if _wait_window_gone(user32, hwnd, timeout_seconds, sleep, monotonic):
+        return "WM_CLOSE"
+    _send_ctrl_w_to_foreground(hwnd)
+    if _wait_window_gone(user32, hwnd, timeout_seconds, sleep, monotonic):
+        return "Ctrl+W"
+    raise RuntimeError("关闭公众号主页窗口失败：窗口仍然存在")
+
+
+def _wait_window_gone(
+    user32: Any,
+    hwnd: int,
+    timeout_seconds: float,
+    sleep: Callable[[float], None],
+    monotonic: Callable[[], float],
+) -> bool:
+    deadline = monotonic() + max(0.1, float(timeout_seconds))
+    while True:
+        try:
+            if not int(user32.IsWindow(hwnd) or 0):
+                return True
+        except Exception:
+            pass
+        now = monotonic()
+        if now >= deadline:
+            return False
+        sleep(min(0.1, max(0.0, deadline - now)))
 
 
 def _send_ctrl_w_to_foreground(
