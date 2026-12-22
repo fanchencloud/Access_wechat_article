@@ -22,7 +22,11 @@ from src.modules.request.article_html_requester import (
     ArticleHtmlRequester,
     PreparedArticleHtml,
 )
-from src.modules.request.article_parser import ArticleParseError, WechatArticleParser
+from src.modules.request.article_parser import (
+    ArticleBodyMissingError,
+    ArticleParseError,
+    WechatArticleParser,
+)
 from src.services.archive.resource_commit_service import ResourceCommitService
 from src.services.runtime.database_write_coordinator import DatabaseWriteCoordinator
 from src.storage.repositories.account_repository import AccountRepository
@@ -107,6 +111,14 @@ class HtmlParseSaveService:
             detail = self._parser.parse_and_validate(
                 prepared.html,
                 fallback_link=fallback_link,
+            )
+        except ArticleBodyMissingError:
+            # 分享/链接类文章没有可保存正文：按跳过上报而非失败，
+            # 调用方以 warning 级别记录后继续后续文章。
+            return ServiceResult(
+                status=TaskStatus.SKIPPED,
+                data=None,
+                message="文章无可保存正文（分享/链接类文章），已跳过存储",
             )
         except ArticleParseError as exc:
             return ServiceResult.failure(ErrorCode.PARSE_FAILED, str(exc))

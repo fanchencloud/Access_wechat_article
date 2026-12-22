@@ -14,6 +14,15 @@ class ArticleParseError(RuntimeError):
     """微信文章 HTML 无效或缺少必要字段。"""
 
 
+class ArticleBodyMissingError(ArticleParseError):
+    """文章没有可保存正文（分享/链接类文章等）。
+
+    调用方据此把任务降级为"跳过"而非"失败"：这类页面本来就没有传统
+    js_content 正文容器，不是采集链路故障（2026-12-22 hzzlh2015 实证：
+    文章内容是分享的另一篇公众号文章链接）。
+    """
+
+
 METRIC_KEYS = {
     "audience_count": ("tts_heard_person_cnt", "audience_count", "ori_read_num"),
     "read_count": ("read_num", "read_num_new", "real_read_num"),
@@ -42,7 +51,8 @@ class WechatArticleParser:
     ) -> ArticleDetail:
         source = str(html_text or "")
         if not _has_valid_article_body(source):
-            raise ArticleParseError("HTML 不包含有效微信文章正文")
+            # 消息文案保持不变；异常类型让调用方区分"跳过"与"失败"。
+            raise ArticleBodyMissingError("HTML 不包含有效微信文章正文")
 
         account_name = _extract_account_name(source)
         title = _extract_title(source)
